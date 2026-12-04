@@ -1,0 +1,138 @@
+// EpochFork Phase 6 — Multi-SM CUDA Kernels (sm_75, sm_80, sm_89, sm_90, sm_120 + PTX)
+//
+// Compiled via `nvcc --fatbin` on Colab Pro+ and loaded dynamically through
+// `cuModuleLoadDataEx` + `cuLaunchKernel` (zero local CUDA SDK required on Windows).
+
+#include <stdint.h>
+
+extern "C" {
+
+/// Coalesced GPU-side `uint16_t -> int64_t` token unpack (4x PCIe H2D reduction).
+__global__ void epfk_unpack_u16_to_i64(
+    const uint16_t* __restrict__ src,
+    int64_t* __restrict__ dst,
+    uint64_t n
+) {
+    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    if (idx < n) {
+        dst[idx] = (int64_t)src[idx];
+    }
+}
+
+/// Builds FlashAttention varlen reset `position_ids` and per-token `doc_slot` IDs
+/// directly from `cu_seqlens[0..n_docs+1]` on GPU via binary search.
+/// Block-diagonal causal mask is simply `(doc_slot[q] == doc_slot[k]) && (q >= k)`.
+__global__ void epfk_build_varlen_positions(
+    const int32_t* __restrict__ cu_seqlens,
+    uint32_t n_docs,
+    int64_t* __restrict__ out_pos_ids,
+    int32_t* __restrict__ out_doc_slots,
+    uint32_t total_tokens
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_tokens) {
+        return;
+    }
+    // Binary search for largest d in [0, n_docs) such that cu_seqlens[d] <= idx
+    uint32_t lo = 0;
+    uint32_t hi = n_docs;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (cu_seqlens[mid] <= (int32_t)idx) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    int32_t start = cu_seqlens[lo];
+    int32_t end = cu_seqlens[lo + 1];
+    if ((int32_t)idx < end) {
+        out_pos_ids[idx] = (int64_t)((int32_t)idx - start);
+        out_doc_slots[idx] = (int32_t)lo;
+    } else {
+        // Trailing pad region past last document
+        out_pos_ids[idx] = 0;
+        out_doc_slots[idx] = -1;
+    }
+}
+
+/// Parallel GPU block-reduced 64-bit SplitMix checksum over a contiguous `uint32_t` tensor buffer.
+/// Writes one deterministic 64-bit partial hash per CUDA block into `out_block_hashes[blockIdx.x]`.
+__global__ void epfk_tensor_checksum_u32(
+    const uint32_t* __restrict__ data,
+    uint64_t n_u32,
+    uint64_t* __restrict__ out_block_hashes
+) {
+    __shared__ uint64_t sdata[256];
+    uint64_t tid = (uint64_t)threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + tid;
+
+    uint64_t acc = 0x9E3779B97F4A7C15ULL ^ (i * 0xBF58476D1CE4E5B9ULL);
+    for (; i < n_u32; i += stride) {
+        uint64_t v = ((uint64_t)data[i] + (i * 0x94D049BB133111EBULL));
+        v ^= v >> 30;
+        v *= 0xBF58476D1CE4E5B9ULL;
+        v ^= v >> 27;
+        v *= 0x94D049BB133111EBULL;
+        v ^= v >> 31;
+        acc ^= v;
+    }
+    sdata[tid] = acc;
+    __syncthreads();
+
+    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] ^= sdata[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_block_hashes[blockIdx.x] = sdata[0];
+    }
+}
+
+/// GPU-side bit-exact match for Zig's Ordered-Float BF16 ZigZag residual + byte-plane split!
+/// Produces bit-identical `out_hi[n]` and `out_lo[n]` byte planes to `tfk_delta_encode_bf16`.
+__global__ void epfk_delta_encode_bf16_gpu(
+    const uint16_t* __restrict__ cur,
+    const uint16_t* __restrict__ base,
+    uint8_t* __restrict__ out_hi,
+    uint8_t* __restrict__ out_lo,
+    uint64_t n
+) {
+    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    uint16_t c = cur[idx];
+    uint16_t b = base[idx];
+    uint16_t oc = c ^ ((c & 0x8000u) ? 0xFFFFu : 0x8000u);
+    uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
+    int16_t diff = (int16_t)(oc - ob);
+    uint16_t zz = (uint16_t)(((uint16_t)diff << 1) ^ (uint16_t)(diff >> 15));
+    out_hi[idx] = (uint8_t)(zz >> 8);
+    out_lo[idx] = (uint8_t)(zz & 0xFFu);
+}
+
+/// Inverse GPU-side Ordered-Float BF16 delta decode (bit-exact round-trip with CPU Zig & GPU encode).
+__global__ void epfk_delta_decode_bf16_gpu(
+    const uint8_t* __restrict__ in_hi,
+    const uint8_t* __restrict__ in_lo,
+    const uint16_t* __restrict__ base,
+    uint16_t* __restrict__ out_cur,
+    uint64_t n
+) {
+    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    uint16_t zz = ((uint16_t)in_hi[idx] << 8) | (uint16_t)in_lo[idx];
+    int16_t diff = (int16_t)((zz >> 1) ^ (uint16_t)(-(int16_t)(zz & 1u)));
+    uint16_t b = base[idx];
+    uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
+    uint16_t oc = (uint16_t)(ob + (uint16_t)diff);
+    out_cur[idx] = oc ^ ((oc & 0x8000u) ? 0x8000u : 0xFFFFu);
+}
+
+} // extern "C"

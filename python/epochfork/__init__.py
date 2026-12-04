@@ -19,6 +19,9 @@ from epochfork._native import (
     DlpackBuffer,
     NativeCheckpointer as _NativeCheckpointer,
     NativeDataLoader as _NativeDataLoader,
+    NativeGpuKernels as _NativeGpuKernels,
+    NativeHubClient as _NativeHubClient,
+    NativeHubServer as _NativeHubServer,
     RunTracker as _NativeRunTracker,
     hw_info,
     py_branch_run as branch_run,
@@ -52,6 +55,9 @@ __all__ = [
     "load_blame_bundle",
     "replay_blame",
     "bisect_run",
+    "HubServer",
+    "HubClient",
+    "GpuKernels",
 ]
 
 _DTYPE_TO_STR = {
@@ -413,13 +419,15 @@ def replay_blame(
     *,
     loss_fn: Optional[Callable[[torch.nn.Module, torch.Tensor, torch.Tensor], torch.Tensor]] = None,
     device: str = "cuda:0",
+    ckpt_root_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """Replays each individual document in a `spike.epbundle` against the pre-spike checkpoint
     on `device` (e.g., local RTX 4060) and ranks documents by per-doc gradient L2 norm & loss."""
     bundle = load_blame_bundle(bundle_path)
+    effective_ckpt_root = ckpt_root_override or bundle["ckpt_root"]
     model = model_builder().to(device)
     ckptr = Checkpointer(
-        bundle["ckpt_root"],
+        effective_ckpt_root,
         bundle["run_id"],
         branch=bundle["pre_ckpt_branch"],
     )
@@ -541,3 +549,116 @@ def bisect_run(
         "tested_steps": tested,
         "suspect_doc_ids": suspects,
     }
+
+
+class HubServer:
+    """TLS 1.3 multiplexed dataset + resumable delta-checkpoint Hub server."""
+
+    def __init__(self, bind_addr: str, store_root: str, ckpt_root: str, auth_token: str) -> None:
+        self._native = _NativeHubServer(bind_addr, store_root, ckpt_root, auth_token)
+
+    @property
+    def addr(self) -> str:
+        return self._native.addr
+
+    @property
+    def cert_fingerprint(self) -> str:
+        return self._native.cert_fingerprint
+
+    def shutdown(self) -> None:
+        self._native.shutdown()
+
+    def __enter__(self) -> "HubServer":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.shutdown()
+
+
+class HubClient:
+    """Authenticated TLS 1.3 client for view streaming and resumable delta-checkpoint sync."""
+
+    def __init__(self, addr: str, cert_fingerprint: str, auth_token: str) -> None:
+        self._native = _NativeHubClient(addr, cert_fingerprint, auth_token)
+
+    def reconnect(self) -> None:
+        self._native.reconnect()
+
+    def sync_view(self, view_name: str, cache_root: str, *, max_cache_mb: int = 4096) -> dict[str, Any]:
+        return dict(self._native.sync_view(view_name, cache_root, max_cache_mb))
+
+    def push_checkpoint_step(
+        self, ckpt_root: str, run_id: str, branch: str, step: int
+    ) -> dict[str, Any]:
+        return dict(self._native.push_checkpoint_step(ckpt_root, run_id, branch, step))
+
+    def pull_checkpoint_step(
+        self, local_ckpt_root: str, run_id: str, branch: str, step: int
+    ) -> None:
+        self._native.pull_checkpoint_step(local_ckpt_root, run_id, branch, step)
+
+
+class GpuKernels:
+    """Multi-SM CUDA fatbin kernel dispatcher running on PyTorch's active CUDA Primary Context."""
+
+    def __init__(self, fatbin_path: str, *, device_ordinal: int = 0) -> None:
+        if torch.cuda.is_available():
+            torch.cuda.init()
+            _ = torch.empty(1, device=f"cuda:{device_ordinal}")
+        self.device = torch.device(f"cuda:{device_ordinal}")
+        self._native = _NativeGpuKernels(fatbin_path, device_ordinal)
+
+    def unpack_u16_to_i64(self, src_u16: torch.Tensor) -> torch.Tensor:
+        src = src_u16.contiguous()
+        assert src.is_cuda and src.dtype == torch.uint16
+        out = torch.empty(src.shape, dtype=torch.int64, device=src.device)
+        torch.cuda.current_stream(src.device).synchronize()
+        self._native.unpack_u16_to_i64(src.data_ptr(), out.data_ptr(), src.numel())
+        return out
+
+    def build_varlen_positions(
+        self, cu_seqlens: torch.Tensor, total_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cu = cu_seqlens.contiguous()
+        assert cu.is_cuda and cu.dtype == torch.int32 and cu.ndim == 1 and cu.numel() >= 2
+        n_docs = cu.numel() - 1
+        pos_ids = torch.empty((total_tokens,), dtype=torch.int64, device=cu.device)
+        doc_slots = torch.empty((total_tokens,), dtype=torch.int32, device=cu.device)
+        torch.cuda.current_stream(cu.device).synchronize()
+        self._native.build_varlen_positions(
+            cu.data_ptr(), n_docs, pos_ids.data_ptr(), doc_slots.data_ptr(), total_tokens
+        )
+        return pos_ids, doc_slots
+
+    def tensor_checksum(self, tensor: torch.Tensor) -> int:
+        t = tensor.detach().contiguous()
+        assert t.is_cuda
+        nbytes = t.numel() * t.element_size()
+        assert nbytes % 4 == 0, "tensor byte length must be a multiple of 4 for u32 GPU checksum"
+        torch.cuda.current_stream(t.device).synchronize()
+        return int(self._native.tensor_checksum_u32(t.data_ptr(), nbytes // 4))
+
+    def delta_encode_bf16(
+        self, cur: torch.Tensor, base: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        c = cur.detach().contiguous()
+        b = base.detach().contiguous()
+        assert c.is_cuda and b.is_cuda and c.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+        assert c.numel() == b.numel()
+        hi = torch.empty((c.numel(),), dtype=torch.uint8, device=c.device)
+        lo = torch.empty((c.numel(),), dtype=torch.uint8, device=c.device)
+        torch.cuda.current_stream(c.device).synchronize()
+        self._native.delta_encode_bf16_gpu(c.data_ptr(), b.data_ptr(), hi.data_ptr(), lo.data_ptr(), c.numel())
+        return hi, lo
+
+    def delta_decode_bf16(
+        self, hi: torch.Tensor, lo: torch.Tensor, base: torch.Tensor
+    ) -> torch.Tensor:
+        h = hi.detach().contiguous()
+        l = lo.detach().contiguous()
+        b = base.detach().contiguous()
+        assert h.is_cuda and l.is_cuda and b.is_cuda and b.dtype == torch.bfloat16
+        out = torch.empty_like(b)
+        torch.cuda.current_stream(b.device).synchronize()
+        self._native.delta_decode_bf16_gpu(h.data_ptr(), l.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel())
+        return out

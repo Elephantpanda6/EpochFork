@@ -15,6 +15,8 @@ pub type CuDevice = c_int;
 pub type CuContext = *mut c_void;
 pub type CuStream = *mut c_void;
 pub type CuEvent = *mut c_void;
+pub type CuModule = *mut c_void;
+pub type CuFunction = *mut c_void;
 pub type CuDevicePtr = u64;
 
 pub const CUDA_SUCCESS: CuResult = 0;
@@ -67,6 +69,29 @@ struct DriverFns {
     cuEventDestroy_v2: unsafe extern "C" fn(CuEvent) -> CuResult,
     cuEventRecord: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
     cuEventSynchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
+    cuModuleLoadDataEx: unsafe extern "C" fn(
+        *mut CuModule,
+        *const c_void,
+        c_uint,
+        *mut c_int,
+        *mut *mut c_void,
+    ) -> CuResult,
+    cuModuleUnload: unsafe extern "C" fn(CuModule) -> CuResult,
+    cuModuleGetFunction:
+        unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
+    cuLaunchKernel: unsafe extern "C" fn(
+        CuFunction,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        CuStream,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CuResult,
 }
 
 // SAFETY: CUDA Driver API function pointers are process-global and thread-safe.
@@ -172,6 +197,37 @@ fn load_driver_once() -> Result<Arc<DriverFns>, CudaError> {
             cuEventSynchronize: sym!(
                 cuEventSynchronize,
                 unsafe extern "C" fn(CuEvent) -> CuResult
+            ),
+            cuModuleLoadDataEx: sym!(
+                cuModuleLoadDataEx,
+                unsafe extern "C" fn(
+                    *mut CuModule,
+                    *const c_void,
+                    c_uint,
+                    *mut c_int,
+                    *mut *mut c_void,
+                ) -> CuResult
+            ),
+            cuModuleUnload: sym!(cuModuleUnload, unsafe extern "C" fn(CuModule) -> CuResult),
+            cuModuleGetFunction: sym!(
+                cuModuleGetFunction,
+                unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult
+            ),
+            cuLaunchKernel: sym!(
+                cuLaunchKernel,
+                unsafe extern "C" fn(
+                    CuFunction,
+                    c_uint,
+                    c_uint,
+                    c_uint,
+                    c_uint,
+                    c_uint,
+                    c_uint,
+                    c_uint,
+                    CuStream,
+                    *mut *mut c_void,
+                    *mut *mut c_void,
+                ) -> CuResult
             ),
             _lib: lib,
         };
@@ -314,6 +370,100 @@ impl CudaContextHandle {
             dptr,
             len: bytes,
         })
+    }
+
+    /// Loads a compiled multi-SM `.fatbin` or PTX image into the active primary CUDA context.
+    pub fn load_module_data(self: &Arc<Self>, image: &[u8]) -> Result<CudaModule, CudaError> {
+        if image.is_empty() {
+            return Err(CudaError::ZeroSize);
+        }
+        self.bind_current_thread()?;
+        let mut module: CuModule = ptr::null_mut();
+        check("cuModuleLoadDataEx", unsafe {
+            (self.drv.cuModuleLoadDataEx)(
+                &mut module,
+                image.as_ptr() as *const c_void,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        })?;
+        Ok(CudaModule {
+            ctx: Arc::clone(self),
+            raw: module,
+        })
+    }
+}
+
+/// Loaded CUDA fatbin/PTX module owning its `CUmodule` handle.
+pub struct CudaModule {
+    ctx: Arc<CudaContextHandle>,
+    raw: CuModule,
+}
+
+unsafe impl Send for CudaModule {}
+unsafe impl Sync for CudaModule {}
+
+impl CudaModule {
+    pub fn function(&self, name: &str) -> Result<CudaFunction, CudaError> {
+        self.ctx.bind_current_thread()?;
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| CudaError::Api { op: "cuModuleGetFunction", code: 1 })?;
+        let mut func: CuFunction = ptr::null_mut();
+        check("cuModuleGetFunction", unsafe {
+            (self.ctx.drv.cuModuleGetFunction)(&mut func, self.raw, cname.as_ptr())
+        })?;
+        Ok(CudaFunction {
+            ctx: Arc::clone(&self.ctx),
+            raw: func,
+        })
+    }
+}
+
+impl Drop for CudaModule {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_current_thread();
+        let _ = unsafe { (self.ctx.drv.cuModuleUnload)(self.raw) };
+    }
+}
+
+/// Handle to a kernel entry point inside a loaded `CudaModule`.
+pub struct CudaFunction {
+    ctx: Arc<CudaContextHandle>,
+    raw: CuFunction,
+}
+
+unsafe impl Send for CudaFunction {}
+unsafe impl Sync for CudaFunction {}
+
+impl CudaFunction {
+    /// Launches the kernel on `stream` with raw kernel parameter pointers.
+    ///
+    /// # Safety
+    /// Caller must ensure `params` matches the kernel's exact C ABI argument layout
+    /// and that all device pointers remain valid until the stream completes.
+    pub unsafe fn launch(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_mem_bytes: u32,
+        stream: &CudaStream,
+        params: &mut [*mut c_void],
+    ) -> Result<(), CudaError> {
+        self.ctx.bind_current_thread()?;
+        check("cuLaunchKernel", (self.ctx.drv.cuLaunchKernel)(
+            self.raw,
+            grid.0,
+            grid.1,
+            grid.2,
+            block.0,
+            block.1,
+            block.2,
+            shared_mem_bytes,
+            stream.raw(),
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        ))
     }
 }
 

@@ -62,6 +62,7 @@ fn compile_unit(
     ]);
     if pic {
         cmd.arg("-fPIC");
+        cmd.arg("-fno-stack-check");
     }
     cmd.arg("--cache-dir").arg(cache_dir);
     cmd.arg(format!("-femit-bin={}", out_file.display()));

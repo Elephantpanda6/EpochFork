@@ -1,9 +1,12 @@
 pub mod driver;
+pub mod kernels;
 
 pub use driver::{
-    CuContext, CuDevice, CuDevicePtr, CuEvent, CuResult, CuStream, CudaContextHandle,
-    CudaDeviceInfo, CudaError, CudaEvent, CudaStream, DeviceBuffer, PinnedBuffer,
+    CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult, CuStream,
+    CudaContextHandle, CudaDeviceInfo, CudaError, CudaEvent, CudaFunction, CudaModule, CudaStream,
+    DeviceBuffer, PinnedBuffer,
 };
+pub use kernels::EpochForkGpuKernels;
 
 #[cfg(test)]
 mod tests {

@@ -6,6 +6,7 @@ use epochfork_cuda::CudaContextHandle;
 use epochfork_lineage::{
     bisect_checkpoints, branch_run, export_blame_bundle, read_wal, wal_path, BisectVerdict,
 };
+use epochfork_net::{start_hub, HubClient, HubConfig, LocalLruCache};
 use epochfork_store::DatasetStore;
 use std::path::PathBuf;
 use std::process::Command;
@@ -113,6 +114,57 @@ enum Commands {
         bad: u64,
         #[arg(long)]
         eval: String,
+    },
+    /// Run the TLS 1.3 multiplexed dataset + resumable delta-checkpoint Hub daemon.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7443")]
+        bind: String,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ckpt_root: PathBuf,
+        #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
+        token: String,
+    },
+    /// Push a committed checkpoint step (with byte-range resume & anchored base) to a Hub.
+    SyncPush {
+        #[arg(long)]
+        addr: String,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
+        token: String,
+        #[arg(long)]
+        ckpt_root: PathBuf,
+        #[arg(long)]
+        run: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        step: u64,
+    },
+    /// Pull an MVCC dataset view or committed checkpoint step from a Hub into local storage.
+    SyncPull {
+        #[arg(long)]
+        addr: String,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
+        token: String,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long)]
+        view: Option<String>,
+        #[arg(long, default_value_t = 4096)]
+        cache_mb: u64,
+        #[arg(long)]
+        ckpt_root: Option<PathBuf>,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        step: Option<u64>,
     },
 }
 
@@ -316,6 +368,88 @@ fn main() -> Result<()> {
                 "BISECT COMPLETE: last_good={}, first_bad={}, tested={:?}, suspect_docs={:?}",
                 rep.last_good_step, rep.first_bad_step, rep.tested_steps, rep.suspect_doc_ids
             );
+        }
+        Commands::Serve {
+            bind,
+            store,
+            ckpt_root,
+            token,
+        } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let hub = start_hub(
+                    &bind,
+                    HubConfig {
+                        store_root: store,
+                        ckpt_root,
+                        auth_token: token,
+                    },
+                )
+                .await?;
+                println!("EPOCHFORK HUB TLS 1.3 LISTENING: {}", hub.addr);
+                println!("CERT_BLAKE3_FINGERPRINT={}", hub.cert_blake3_hex);
+                tokio::signal::ctrl_c().await?;
+                hub.shutdown().await;
+                Ok::<(), anyhow::Error>(())
+            })?;
+        }
+        Commands::SyncPush {
+            addr,
+            fingerprint,
+            token,
+            ckpt_root,
+            run,
+            branch,
+            step,
+        } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            let summary = rt.block_on(async move {
+                let mut client = HubClient::connect(&addr, &fingerprint, &token).await?;
+                let s = client
+                    .push_checkpoint_step(&ckpt_root, &run, &branch, step)
+                    .await?;
+                Ok::<_, anyhow::Error>(s)
+            })?;
+            println!(
+                "SYNC-PUSH OK: files_uploaded={}, skipped={}, sent={}B, resumed={}B",
+                summary.files_uploaded,
+                summary.skipped_already_committed,
+                summary.total_bytes_sent,
+                summary.resumed_bytes
+            );
+        }
+        Commands::SyncPull {
+            addr,
+            fingerprint,
+            token,
+            store,
+            view,
+            cache_mb,
+            ckpt_root,
+            run,
+            branch,
+            step,
+        } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let mut client = HubClient::connect(&addr, &fingerprint, &token).await?;
+                if let (Some(st), Some(vn)) = (store, view) {
+                    let mut cache = LocalLruCache::open(&st, cache_mb * 1024 * 1024)?;
+                    let vm = client.sync_view_to_cache(&vn, &mut cache).await?;
+                    println!(
+                        "SYNC-PULL VIEW OK: '{}' (active_docs={}, shards={}, cache_bytes={})",
+                        vn,
+                        vm.active_doc_count,
+                        vm.shards.len(),
+                        cache.total_bytes()
+                    );
+                }
+                if let (Some(cr), Some(rid), Some(st)) = (ckpt_root, run, step) {
+                    client.pull_checkpoint_step(&cr, &rid, &branch, st).await?;
+                    println!("SYNC-PULL CKPT OK: {rid}@{branch}:{st} -> {}", cr.display());
+                }
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
     }
     Ok(())

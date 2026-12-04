@@ -15,5 +15,7 @@ epochfork-cuda.workspace = true
 epochfork-pack.workspace = true
 epochfork-ckpt.workspace = true
 epochfork-lineage.workspace = true
+epochfork-net.workspace = true
 pyo3.workspace = true
 hex.workspace = true
+tokio.workspace = true

@@ -1,0 +1,56 @@
+{
+  "gpu_vram_free_before_gb": 34.6,
+  "gpu_vram_free_after_gb": 34.6,
+  "test1_hw_fatbin": {
+    "hw": {
+      "cpu_tier": "x86_64_v4 (AVX-512)",
+      "sse42": true,
+      "avx2": true,
+      "avx512": true,
+      "cuda_available": true,
+      "cuda_device_count": 1,
+      "cuda_device_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "cuda_total_mib": 97250
+    },
+    "bf16_hi_zero_pct": 99.9,
+    "gpu_kernel_ms": 0.08
+  },
+  "test2_125m_benchmark": {
+    "params_m": 109.53,
+    "peak_vram_gb": 2.33,
+    "packing_density_pct": 95.08,
+    "train_tok_per_sec": 148355.8,
+    "torch_save_mb": 626.84,
+    "torch_save_ms": 303.2,
+    "safetensors_weights_only_mb": 208.92,
+    "safetensors_ms": 107.3,
+    "epochfork_raw_mb": 673.62,
+    "epochfork_base_mb": 406.43,
+    "epochfork_base_ratio": 1.66,
+    "epochfork_base_stall_ms": 255.0,
+    "epochfork_delta_mb": 322.48,
+    "epochfork_delta_ratio": 2.09,
+    "epochfork_delta_stall_ms": 260.7,
+    "bit_exact_restore": true
+  },
+  "test3_sigkill_elastic": {
+    "sigkill_rc": -9,
+    "pre_docs": 12,
+    "post_docs": 84,
+    "total_exact_docs": 96
+  },
+  "test4_tls13_spike_blame": {
+    "spike_step": 9,
+    "pre_ckpt_step": 8,
+    "watchdog_loss": 1.5938,
+    "watchdog_median_loss": 0.3867,
+    "top_culprit_doc_id": 55,
+    "tls13_push": {
+      "files_uploaded": 3,
+      "total_bytes_sent": 350711,
+      "resumed_bytes": 0,
+      "skipped_already_committed": 0
+    },
+    "bundle_path": "/tmp/epochfork_work/g4_exports/spike_g4.epbundle"
+  }
+}

@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "epochfork"
 version = "0.1.0"
 description = "x86-64 + CUDA deterministic elastic data-loading, time-travel debugging, and async delta-checkpoint engine for PyTorch"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "numpy>=1.26",
 ]

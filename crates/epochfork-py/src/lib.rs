@@ -9,11 +9,12 @@ use epochfork_core::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
     delta_encode_fp32, StreamCursor,
 };
-use epochfork_cuda::CudaContextHandle;
+use epochfork_cuda::{CudaContextHandle, CudaStream, EpochForkGpuKernels};
 use epochfork_lineage::{
     branch_run, export_blame_bundle, load_blame_bundle, load_branch_spec, read_wal, wal_path,
     LineageWalWriter, SpikeWatchdog, StepLineageRecord, GENESIS_HASH,
 };
+use epochfork_net::{start_hub, HubClient, HubConfig, LocalLruCache, RunningHub};
 use epochfork_pack::{DeviceMode, ElasticDataLoader, LoaderConfig, PackedBatch};
 use epochfork_store::{DatasetStore, DocMeta, IngestOptions};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -913,6 +914,271 @@ fn py_delta_decode_fp32<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: Native TLS 1.3 Hub Server & Resumable Client
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "NativeHubServer")]
+pub struct PyHubServer {
+    rt: tokio::runtime::Runtime,
+    hub: Option<RunningHub>,
+    #[pyo3(get)]
+    pub addr: String,
+    #[pyo3(get)]
+    pub cert_fingerprint: String,
+}
+
+#[pymethods]
+impl PyHubServer {
+    #[new]
+    #[pyo3(signature = (bind_addr, store_root, ckpt_root, auth_token))]
+    pub fn new(
+        bind_addr: &str,
+        store_root: &str,
+        ckpt_root: &str,
+        auth_token: &str,
+    ) -> PyResult<Self> {
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let hub = rt
+            .block_on(start_hub(
+                bind_addr,
+                HubConfig {
+                    store_root: store_root.into(),
+                    ckpt_root: ckpt_root.into(),
+                    auth_token: auth_token.to_string(),
+                },
+            ))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let addr = hub.addr.to_string();
+        let cert_fingerprint = hub.cert_blake3_hex.clone();
+        Ok(Self {
+            rt,
+            hub: Some(hub),
+            addr,
+            cert_fingerprint,
+        })
+    }
+
+    pub fn shutdown(&mut self, py: Python<'_>) {
+        if let Some(h) = self.hub.take() {
+            py.allow_threads(|| self.rt.block_on(h.shutdown()));
+        }
+    }
+}
+
+impl Drop for PyHubServer {
+    fn drop(&mut self) {
+        if let Some(h) = self.hub.take() {
+            self.rt.block_on(h.shutdown());
+        }
+    }
+}
+
+#[pyclass(name = "NativeHubClient")]
+pub struct PyHubClient {
+    rt: tokio::runtime::Runtime,
+    client: HubClient,
+}
+
+#[pymethods]
+impl PyHubClient {
+    #[new]
+    pub fn new(addr: &str, cert_fingerprint: &str, auth_token: &str) -> PyResult<Self> {
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let client = rt
+            .block_on(HubClient::connect(addr, cert_fingerprint, auth_token))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self { rt, client })
+    }
+
+    pub fn reconnect(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| self.rt.block_on(self.client.reconnect()))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (view_name, cache_root, max_cache_mb=4096))]
+    pub fn sync_view<'py>(
+        &mut self,
+        py: Python<'py>,
+        view_name: &str,
+        cache_root: &str,
+        max_cache_mb: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let vm = py
+            .allow_threads(|| {
+                let mut cache = LocalLruCache::open(cache_root, max_cache_mb * 1024 * 1024)
+                    .map_err(|e| epochfork_net::HubError::Io(e))?;
+                self.rt
+                    .block_on(self.client.sync_view_to_cache(view_name, &mut cache))
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let d = PyDict::new(py);
+        d.set_item("name", vm.name)?;
+        d.set_item("view_hash", hex::encode(vm.view_hash))?;
+        d.set_item("active_doc_count", vm.active_doc_count)?;
+        d.set_item("shard_count", vm.shards.len())?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (ckpt_root, run_id, branch, step))]
+    pub fn push_checkpoint_step<'py>(
+        &mut self,
+        py: Python<'py>,
+        ckpt_root: &str,
+        run_id: &str,
+        branch: &str,
+        step: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let s = py
+            .allow_threads(|| {
+                self.rt.block_on(self.client.push_checkpoint_step(
+                    Path::new(ckpt_root),
+                    run_id,
+                    branch,
+                    step,
+                ))
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let d = PyDict::new(py);
+        d.set_item("files_uploaded", s.files_uploaded)?;
+        d.set_item("total_bytes_sent", s.total_bytes_sent)?;
+        d.set_item("resumed_bytes", s.resumed_bytes)?;
+        d.set_item("skipped_already_committed", s.skipped_already_committed)?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (local_ckpt_root, run_id, branch, step))]
+    pub fn pull_checkpoint_step(
+        &mut self,
+        py: Python<'_>,
+        local_ckpt_root: &str,
+        run_id: &str,
+        branch: &str,
+        step: u64,
+    ) -> PyResult<()> {
+        py.allow_threads(|| {
+            self.rt.block_on(self.client.pull_checkpoint_step(
+                Path::new(local_ckpt_root),
+                run_id,
+                branch,
+                step,
+            ))
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: Multi-SM CUDA Fatbin Kernel Dispatcher (cuModuleLoadDataEx)
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "NativeGpuKernels")]
+pub struct PyGpuKernels {
+    kernels: EpochForkGpuKernels,
+    stream: CudaStream,
+}
+
+#[pymethods]
+impl PyGpuKernels {
+    #[new]
+    #[pyo3(signature = (fatbin_path, device_ordinal=0))]
+    pub fn new(fatbin_path: &str, device_ordinal: i32) -> PyResult<Self> {
+        let ctx = CudaContextHandle::retain_primary(device_ordinal)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let kernels = EpochForkGpuKernels::load_from_file(Arc::clone(&ctx), fatbin_path)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let stream = ctx
+            .create_stream()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self { kernels, stream })
+    }
+
+    pub fn unpack_u16_to_i64(&self, src_ptr: u64, dst_ptr: u64, n: u64) -> PyResult<()> {
+        unsafe {
+            self.kernels
+                .unpack_u16_to_i64(&self.stream, src_ptr, dst_ptr, n)
+        }
+        .and_then(|_| self.stream.synchronize())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn build_varlen_positions(
+        &self,
+        cu_seqlens_ptr: u64,
+        n_docs: u32,
+        out_pos_ptr: u64,
+        out_slots_ptr: u64,
+        total_tokens: u32,
+    ) -> PyResult<()> {
+        unsafe {
+            self.kernels.build_varlen_positions(
+                &self.stream,
+                cu_seqlens_ptr,
+                n_docs,
+                out_pos_ptr,
+                out_slots_ptr,
+                total_tokens,
+            )
+        }
+        .and_then(|_| self.stream.synchronize())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn tensor_checksum_u32(&self, data_ptr: u64, n_u32: u64) -> PyResult<u64> {
+        unsafe {
+            self.kernels
+                .tensor_checksum_u32(&self.stream, data_ptr, n_u32)
+        }
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn delta_encode_bf16_gpu(
+        &self,
+        cur_ptr: u64,
+        base_ptr: u64,
+        out_hi_ptr: u64,
+        out_lo_ptr: u64,
+        n: u64,
+    ) -> PyResult<()> {
+        unsafe {
+            self.kernels.delta_encode_bf16_gpu(
+                &self.stream,
+                cur_ptr,
+                base_ptr,
+                out_hi_ptr,
+                out_lo_ptr,
+                n,
+            )
+        }
+        .and_then(|_| self.stream.synchronize())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn delta_decode_bf16_gpu(
+        &self,
+        in_hi_ptr: u64,
+        in_lo_ptr: u64,
+        base_ptr: u64,
+        out_cur_ptr: u64,
+        n: u64,
+    ) -> PyResult<()> {
+        unsafe {
+            self.kernels.delta_decode_bf16_gpu(
+                &self.stream,
+                in_hi_ptr,
+                in_lo_ptr,
+                base_ptr,
+                out_cur_ptr,
+                n,
+            )
+        }
+        .and_then(|_| self.stream.synchronize())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDlpackBuffer>()?;
@@ -921,6 +1187,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeDataLoader>()?;
     m.add_class::<PyNativeCheckpointer>()?;
     m.add_class::<PyRunTracker>()?;
+    m.add_class::<PyHubServer>()?;
+    m.add_class::<PyHubClient>()?;
+    m.add_class::<PyGpuKernels>()?;
     m.add_function(wrap_pyfunction!(hw_info, m)?)?;
     m.add_function(wrap_pyfunction!(py_crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(py_delta_encode_bf16, m)?)?;

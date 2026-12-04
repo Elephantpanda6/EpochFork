@@ -7,6 +7,7 @@ members = [
     "crates/epochfork-pack",
     "crates/epochfork-ckpt",
     "crates/epochfork-lineage",
+    "crates/epochfork-net",
     "crates/epochfork-py",
     "crates/epochfork-cli",
 ]
@@ -23,6 +24,7 @@ epochfork-cuda = { path = "crates/epochfork-cuda" }
 epochfork-pack = { path = "crates/epochfork-pack" }
 epochfork-ckpt = { path = "crates/epochfork-ckpt" }
 epochfork-lineage = { path = "crates/epochfork-lineage" }
+epochfork-net = { path = "crates/epochfork-net" }
 
 anyhow = "1"
 thiserror = "2"
@@ -35,6 +37,10 @@ crossbeam-channel = "0.5"
 libloading = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs", "signal"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.13"
 pyo3 = { version = "0.23", features = ["extension-module"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
