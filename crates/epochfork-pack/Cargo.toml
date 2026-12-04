@@ -1,0 +1,14 @@
+[package]
+name = "epochfork-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochfork-core.workspace = true
+epochfork-store.workspace = true
+epochfork-cuda.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+blake3.workspace = true
+crossbeam-channel.workspace = true

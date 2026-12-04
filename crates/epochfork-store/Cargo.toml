@@ -1,0 +1,18 @@
+[package]
+name = "epochfork-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochfork-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+roaring.workspace = true
+hex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

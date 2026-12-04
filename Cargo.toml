@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/epochfork-core",
+    "crates/epochfork-store",
+    "crates/epochfork-cuda",
+    "crates/epochfork-pack",
+    "crates/epochfork-py",
+    "crates/epochfork-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+epochfork-core = { path = "crates/epochfork-core" }
+epochfork-store = { path = "crates/epochfork-store" }
+epochfork-cuda = { path = "crates/epochfork-cuda" }
+epochfork-pack = { path = "crates/epochfork-pack" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+zstd = "0.13"
+roaring = "0.10"
+crossbeam-channel = "0.5"
+libloading = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+pyo3 = { version = "0.23", features = ["extension-module"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

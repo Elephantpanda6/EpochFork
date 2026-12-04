@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "epochfork"
+version = "0.1.0"
+description = "x86-64 + CUDA deterministic elastic data-loading, time-travel debugging, and async delta-checkpoint engine for PyTorch"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.7",
+    "pytest>=8.0",
+]
+
+[tool.maturin]
+manifest-path = "crates/epochfork-py/Cargo.toml"
+python-source = "python"
+module-name = "epochfork._native"
+features = ["pyo3/extension-module"]
+
+[tool.uv]
+managed = true

@@ -1,0 +1,17 @@
+[package]
+name = "epochfork-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "epochfork"
+path = "src/main.rs"
+
+[dependencies]
+epochfork-core.workspace = true
+epochfork-store.workspace = true
+epochfork-cuda.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "epochfork-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+libloading.workspace = true

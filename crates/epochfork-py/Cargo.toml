@@ -1,0 +1,17 @@
+[package]
+name = "epochfork-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+epochfork-core.workspace = true
+epochfork-store.workspace = true
+epochfork-cuda.workspace = true
+epochfork-pack.workspace = true
+pyo3.workspace = true
+hex.workspace = true
