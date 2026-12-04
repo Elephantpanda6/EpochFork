@@ -1,0 +1,16 @@
+[package]
+name = "epochfork-lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochfork-core.workspace = true
+epochfork-store.workspace = true
+epochfork-ckpt.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+hex.workspace = true

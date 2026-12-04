@@ -5,6 +5,8 @@ members = [
     "crates/epochfork-store",
     "crates/epochfork-cuda",
     "crates/epochfork-pack",
+    "crates/epochfork-ckpt",
+    "crates/epochfork-lineage",
     "crates/epochfork-py",
     "crates/epochfork-cli",
 ]
@@ -19,6 +21,8 @@ epochfork-core = { path = "crates/epochfork-core" }
 epochfork-store = { path = "crates/epochfork-store" }
 epochfork-cuda = { path = "crates/epochfork-cuda" }
 epochfork-pack = { path = "crates/epochfork-pack" }
+epochfork-ckpt = { path = "crates/epochfork-ckpt" }
+epochfork-lineage = { path = "crates/epochfork-lineage" }
 
 anyhow = "1"
 thiserror = "2"

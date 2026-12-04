@@ -1,17 +1,26 @@
 mod dlpack;
 
 use dlpack::PyDlpackBuffer;
+use epochfork_ckpt::{
+    list_committed_steps, load_manifest, restore_checkpoint, AsyncCheckpointer, CkptConfig,
+    TensorDtype, TensorInput, TensorSource,
+};
 use epochfork_core::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
     delta_encode_fp32, StreamCursor,
 };
 use epochfork_cuda::CudaContextHandle;
+use epochfork_lineage::{
+    branch_run, export_blame_bundle, load_blame_bundle, load_branch_spec, read_wal, wal_path,
+    LineageWalWriter, SpikeWatchdog, StepLineageRecord, GENESIS_HASH,
+};
 use epochfork_pack::{DeviceMode, ElasticDataLoader, LoaderConfig, PackedBatch};
 use epochfork_store::{DatasetStore, DocMeta, IngestOptions};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 #[pyclass(name = "Batch")]
@@ -325,6 +334,455 @@ impl PyNativeDataLoader {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Native Async Ordered-Float Delta Checkpointer
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "NativeCheckpointer")]
+pub struct PyNativeCheckpointer {
+    inner: AsyncCheckpointer,
+    root_dir: String,
+    run_id: String,
+    branch: String,
+}
+
+#[pymethods]
+impl PyNativeCheckpointer {
+    #[new]
+    #[pyo3(signature = (root_dir, run_id, branch="main", base_interval=5, zstd_level=3, pinned_tile_mb=128))]
+    pub fn new(
+        root_dir: &str,
+        run_id: &str,
+        branch: &str,
+        base_interval: usize,
+        zstd_level: i32,
+        pinned_tile_mb: usize,
+    ) -> PyResult<Self> {
+        let mut cfg = CkptConfig::new(root_dir, run_id, branch);
+        cfg.base_interval = base_interval;
+        cfg.zstd_level = zstd_level;
+        cfg.pinned_tile_mb = pinned_tile_mb;
+        let inner = AsyncCheckpointer::open(cfg)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner,
+            root_dir: root_dir.to_string(),
+            run_id: run_id.to_string(),
+            branch: branch.to_string(),
+        })
+    }
+
+    /// Accepts list of tuples:
+    /// `(name: str, shape: list[int], dtype: str, is_cuda: bool, device_ord: int, data_ptr: int, byte_len: int, host_bytes: Optional[bytes])`
+    #[pyo3(signature = (step, tensor_specs, cursor_bytes=None, rng_blob=None, metadata_json="{}", force_base=false))]
+    #[allow(clippy::type_complexity)]
+    pub fn save_async(
+        &mut self,
+        step: u64,
+        tensor_specs: Vec<(String, Vec<usize>, String, bool, i32, u64, usize, Option<Vec<u8>>)>,
+        cursor_bytes: Option<&[u8]>,
+        rng_blob: Option<Vec<u8>>,
+        metadata_json: &str,
+        force_base: bool,
+    ) -> PyResult<u64> {
+        let cursor = match cursor_bytes {
+            Some(b) => Some(
+                StreamCursor::from_cbor(b)
+                    .map_err(|e| PyValueError::new_err(format!("invalid cursor CBOR: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let mut inputs = Vec::with_capacity(tensor_specs.len());
+        for (name, shape, dtype_s, is_cuda, dev_ord, ptr, byte_len, host_opt) in tensor_specs {
+            let dtype = TensorDtype::from_str_name(&dtype_s).ok_or_else(|| {
+                PyValueError::new_err(format!("unsupported dtype '{dtype_s}' for '{name}'"))
+            })?;
+            let source = if is_cuda {
+                TensorSource::CudaPtr {
+                    device_ordinal: dev_ord,
+                    ptr,
+                    byte_len,
+                }
+            } else {
+                let bytes = host_opt.ok_or_else(|| {
+                    PyValueError::new_err(format!("missing host_bytes for CPU tensor '{name}'"))
+                })?;
+                TensorSource::Host(bytes)
+            };
+            inputs.push(TensorInput {
+                name,
+                shape,
+                dtype,
+                source,
+            });
+        }
+
+        self.inner
+            .save_async(
+                step,
+                inputs,
+                cursor,
+                rng_blob,
+                metadata_json.to_string(),
+                force_base,
+            )
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn flush<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let man = py
+            .allow_threads(|| self.inner.flush())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        match man {
+            Some(m) => Ok(Some(manifest_to_pydict(py, &m)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[pyo3(signature = (branch=None))]
+    pub fn list_steps(&self, branch: Option<&str>) -> PyResult<Vec<u64>> {
+        let b = branch.unwrap_or(&self.branch);
+        list_committed_steps(Path::new(&self.root_dir), &self.run_id, b)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (step, branch=None))]
+    pub fn inspect_step<'py>(
+        &self,
+        py: Python<'py>,
+        step: u64,
+        branch: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let b = branch.unwrap_or(&self.branch);
+        let m = load_manifest(Path::new(&self.root_dir), &self.run_id, b, step)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        manifest_to_pydict(py, &m)
+    }
+
+    #[pyo3(signature = (step, branch=None))]
+    pub fn restore_raw<'py>(
+        &self,
+        py: Python<'py>,
+        step: u64,
+        branch: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let b = branch.unwrap_or(&self.branch);
+        let restored = py
+            .allow_threads(|| restore_checkpoint(Path::new(&self.root_dir), &self.run_id, b, step))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+        let out = PyDict::new(py);
+        out.set_item("manifest", manifest_to_pydict(py, &restored.manifest)?)?;
+        if let Some(ref cur) = restored.manifest.cursor {
+            let cb = cur
+                .to_cbor()
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            out.set_item("cursor_bytes", PyBytes::new(py, &cb))?;
+        } else {
+            out.set_item("cursor_bytes", py.None())?;
+        }
+        if let Some(ref rng) = restored.rng_blob {
+            out.set_item("rng_blob", PyBytes::new(py, rng))?;
+        } else {
+            out.set_item("rng_blob", py.None())?;
+        }
+
+        let tlist = PyList::empty(py);
+        for t in restored.tensors {
+            let td = PyDict::new(py);
+            td.set_item("name", t.name)?;
+            td.set_item("shape", t.shape)?;
+            td.set_item("dtype", t.dtype.as_str())?;
+            td.set_item("bytes", PyBytes::new(py, &t.bytes))?;
+            tlist.append(td)?;
+        }
+        out.set_item("tensors", tlist)?;
+        Ok(out)
+    }
+}
+
+fn manifest_to_pydict<'py>(
+    py: Python<'py>,
+    m: &epochfork_ckpt::CheckpointManifest,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("run_id", &m.run_id)?;
+    d.set_item("branch", &m.branch)?;
+    d.set_item("step", m.step)?;
+    d.set_item("is_base", m.is_base)?;
+    d.set_item("base_branch", &m.base_branch)?;
+    d.set_item("base_step", m.base_step)?;
+    d.set_item("total_raw_bytes", m.total_raw_bytes)?;
+    d.set_item("total_compressed_bytes", m.total_compressed_bytes)?;
+    d.set_item("compression_ratio", m.compression_ratio())?;
+    d.set_item("stall_us", m.stall_us)?;
+    d.set_item("metadata_json", &m.metadata_json)?;
+    Ok(d)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Native Run-Lineage WAL, MAD Spike Watchdog, Branch, Blame & Bisect
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "RunTracker")]
+pub struct PyRunTracker {
+    wal: LineageWalWriter,
+    watchdog: SpikeWatchdog,
+    view_hash: [u8; 32],
+}
+
+#[pymethods]
+impl PyRunTracker {
+    #[new]
+    #[pyo3(signature = (ckpt_root, run_id, branch="main", view_hash_hex=None, spike_sigma=4.5, warmup=8, window=64))]
+    pub fn new(
+        ckpt_root: &str,
+        run_id: &str,
+        branch: &str,
+        view_hash_hex: Option<&str>,
+        spike_sigma: f64,
+        warmup: usize,
+        window: usize,
+    ) -> PyResult<Self> {
+        let mut vh = [0u8; 32];
+        if let Some(h) = view_hash_hex {
+            let decoded = hex::decode(h)
+                .map_err(|e| PyValueError::new_err(format!("invalid view_hash hex: {e}")))?;
+            if decoded.len() != 32 {
+                return Err(PyValueError::new_err("view_hash must be 32 bytes (64 hex chars)"));
+            }
+            vh.copy_from_slice(&decoded);
+        }
+        let wpath = wal_path(Path::new(ckpt_root), run_id, branch);
+        let wal = LineageWalWriter::open_or_create(&wpath)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let watchdog = SpikeWatchdog::new(window, warmup, spike_sigma);
+        Ok(Self {
+            wal,
+            watchdog,
+            view_hash: vh,
+        })
+    }
+
+    #[pyo3(signature = (step, doc_ids, doc_token_counts, batch_blake3_hex, loss, grad_norm, lr=0.0, tok_per_sec=0.0, ckpt_step=None, micro_batch=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_step<'py>(
+        &mut self,
+        py: Python<'py>,
+        step: u64,
+        doc_ids: Vec<u64>,
+        doc_token_counts: Vec<u32>,
+        batch_blake3_hex: &str,
+        loss: f64,
+        grad_norm: f64,
+        lr: f64,
+        tok_per_sec: f64,
+        ckpt_step: Option<u64>,
+        micro_batch: u32,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let mut bh = [0u8; 32];
+        if let Ok(decoded) = hex::decode(batch_blake3_hex) {
+            if decoded.len() == 32 {
+                bh.copy_from_slice(&decoded);
+            }
+        }
+        let alert = self.watchdog.observe(step, loss, grad_norm, &doc_ids);
+        self.wal
+            .append(StepLineageRecord {
+                step,
+                micro_batch,
+                doc_ids,
+                doc_token_counts,
+                batch_blake3: bh,
+                loss,
+                grad_norm,
+                lr,
+                tok_per_sec,
+                ckpt_step,
+                view_hash: self.view_hash,
+                prev_hash: GENESIS_HASH,
+                record_hash: GENESIS_HASH,
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+        match alert {
+            Some(a) => {
+                let d = PyDict::new(py);
+                d.set_item("step", a.step)?;
+                d.set_item("reason", a.reason)?;
+                d.set_item("loss", a.loss)?;
+                d.set_item("baseline_median_loss", a.baseline_median_loss)?;
+                d.set_item("grad_norm", a.grad_norm)?;
+                d.set_item("baseline_median_grad_norm", a.baseline_median_grad_norm)?;
+                d.set_item("doc_ids", a.doc_ids)?;
+                Ok(Some(d))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn sync(&mut self) -> PyResult<()> {
+        self.wal
+            .sync()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (ckpt_root, store_root, run_id, from_branch, from_step, new_branch, parent_view, drop_doc_ids=vec![], min_quality=None, override_lr=None))]
+#[allow(clippy::too_many_arguments)]
+fn py_branch_run<'py>(
+    py: Python<'py>,
+    ckpt_root: &str,
+    store_root: &str,
+    run_id: &str,
+    from_branch: &str,
+    from_step: u64,
+    new_branch: &str,
+    parent_view: &str,
+    drop_doc_ids: Vec<u64>,
+    min_quality: Option<f32>,
+    override_lr: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = branch_run(
+        Path::new(ckpt_root),
+        Path::new(store_root),
+        run_id,
+        from_branch,
+        from_step,
+        new_branch,
+        parent_view,
+        &drop_doc_ids,
+        min_quality,
+        override_lr,
+    )
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    let d = PyDict::new(py);
+    d.set_item("run_id", spec.run_id)?;
+    d.set_item("branch", spec.branch)?;
+    d.set_item("parent_branch", spec.parent_branch)?;
+    d.set_item("forked_from_step", spec.forked_from_step)?;
+    d.set_item("dataset_view_name", spec.dataset_view_name)?;
+    d.set_item("dataset_view_hash", hex::encode(spec.dataset_view_hash))?;
+    d.set_item("quarantined_doc_ids", spec.quarantined_doc_ids)?;
+    d.set_item("override_lr", spec.override_lr)?;
+    if let Some(cur) = spec.resume_cursor {
+        let cb = cur
+            .to_cbor()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        d.set_item("resume_cursor_bytes", PyBytes::new(py, &cb))?;
+    } else {
+        d.set_item("resume_cursor_bytes", py.None())?;
+    }
+    Ok(d)
+}
+
+#[pyfunction]
+fn py_load_branch_spec<'py>(
+    py: Python<'py>,
+    ckpt_root: &str,
+    run_id: &str,
+    branch: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = load_branch_spec(Path::new(ckpt_root), run_id, branch)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let d = PyDict::new(py);
+    d.set_item("run_id", spec.run_id)?;
+    d.set_item("branch", spec.branch)?;
+    d.set_item("parent_branch", spec.parent_branch)?;
+    d.set_item("forked_from_step", spec.forked_from_step)?;
+    d.set_item("dataset_view_name", spec.dataset_view_name)?;
+    d.set_item("dataset_view_hash", hex::encode(spec.dataset_view_hash))?;
+    d.set_item("quarantined_doc_ids", spec.quarantined_doc_ids)?;
+    d.set_item("override_lr", spec.override_lr)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn py_export_blame_bundle<'py>(
+    py: Python<'py>,
+    ckpt_root: &str,
+    store_root: &str,
+    run_id: &str,
+    branch: &str,
+    target_step: u64,
+    view_name: &str,
+    out_path: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let b = export_blame_bundle(
+        Path::new(ckpt_root),
+        Path::new(store_root),
+        run_id,
+        branch,
+        target_step,
+        view_name,
+        Path::new(out_path),
+    )
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    blame_bundle_to_pydict(py, &b)
+}
+
+#[pyfunction]
+fn py_load_blame_bundle<'py>(py: Python<'py>, bundle_path: &str) -> PyResult<Bound<'py, PyDict>> {
+    let b = load_blame_bundle(Path::new(bundle_path))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    blame_bundle_to_pydict(py, &b)
+}
+
+#[pyfunction]
+fn py_wal_suspect_docs(
+    ckpt_root: &str,
+    run_id: &str,
+    branch: &str,
+    after_step: u64,
+    up_to_step: u64,
+) -> PyResult<Vec<u64>> {
+    let wal = read_wal(&wal_path(Path::new(ckpt_root), run_id, branch))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let mut set = std::collections::BTreeSet::new();
+    for rec in wal.records {
+        if rec.step > after_step && rec.step <= up_to_step {
+            for d in rec.doc_ids {
+                set.insert(d);
+            }
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn blame_bundle_to_pydict<'py>(
+    py: Python<'py>,
+    b: &epochfork_lineage::BlameBundle,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("run_id", &b.run_id)?;
+    d.set_item("branch", &b.branch)?;
+    d.set_item("target_step", b.target_step)?;
+    d.set_item("pre_ckpt_branch", &b.pre_ckpt_branch)?;
+    d.set_item("pre_ckpt_step", b.pre_ckpt_step)?;
+    d.set_item("ckpt_root", &b.ckpt_root)?;
+    d.set_item("view_name", &b.view_name)?;
+    d.set_item("logged_loss", b.logged_loss)?;
+    d.set_item("logged_grad_norm", b.logged_grad_norm)?;
+    d.set_item("logged_lr", b.logged_lr)?;
+    d.set_item("batch_blake3", &b.batch_blake3_hex)?;
+
+    let docs = PyList::empty(py);
+    for doc in &b.docs {
+        let dd = PyDict::new(py);
+        dd.set_item("doc_id", doc.doc_id)?;
+        dd.set_item("tokens", doc.tokens.clone())?;
+        dd.set_item("domain_id", doc.domain_id)?;
+        dd.set_item("quality_score", doc.quality_score)?;
+        docs.append(dd)?;
+    }
+    d.set_item("docs", docs)?;
+    Ok(d)
+}
+
 #[pyfunction]
 fn hw_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let feat = cpu_features();
@@ -461,11 +919,18 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBatch>()?;
     m.add_class::<PyDatasetStore>()?;
     m.add_class::<PyNativeDataLoader>()?;
+    m.add_class::<PyNativeCheckpointer>()?;
+    m.add_class::<PyRunTracker>()?;
     m.add_function(wrap_pyfunction!(hw_info, m)?)?;
     m.add_function(wrap_pyfunction!(py_crc32c, m)?)?;
     m.add_function(wrap_pyfunction!(py_delta_encode_bf16, m)?)?;
     m.add_function(wrap_pyfunction!(py_delta_decode_bf16, m)?)?;
     m.add_function(wrap_pyfunction!(py_delta_encode_fp32, m)?)?;
     m.add_function(wrap_pyfunction!(py_delta_decode_fp32, m)?)?;
+    m.add_function(wrap_pyfunction!(py_branch_run, m)?)?;
+    m.add_function(wrap_pyfunction!(py_load_branch_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(py_export_blame_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(py_load_blame_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wal_suspect_docs, m)?)?;
     Ok(())
 }
