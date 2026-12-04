@@ -1,6 +1,6 @@
-//! EpochFork AVX2 + SSE4.2 (x86_64_v3) kernels.
+//! EpochFork AVX2 (x86_64_v3) kernels.
 //! Compiled strictly in an isolated x86_64_v3 translation unit and dispatched
-//! only after runtime CPUID + XGETBV verification in `root.zig`.
+//! only after full x86_64_v3 runtime CPUID + XGETBV verification in `root.zig`.
 
 const std = @import("std");
 
@@ -196,30 +196,4 @@ pub export fn epfk_avx2_delta_decode_fp32(
         const oc: u32 = fp32ToOrderedScalar(base[i]) +% diff_u;
         out_cur[i] = orderedToFp32Scalar(oc);
     }
-}
-
-/// Hardware SSE4.2 CRC32C using inline x86_64 `crc32q` / `crc32b` instructions.
-pub export fn epfk_sse42_crc32c(seed: u32, data: [*]const u8, len: usize) callconv(.c) u32 {
-    var crc: u64 = ~@as(u64, seed) & 0xFFFF_FFFF;
-    var i: usize = 0;
-
-    while (i + 8 <= len) : (i += 8) {
-        const word = std.mem.readInt(u64, data[i..][0..8], .little);
-        asm ("crc32q %[w], %[c]"
-            : [c] "+r" (crc),
-            : [w] "r" (word),
-        );
-    }
-
-    while (i < len) : (i += 1) {
-        const byte: u8 = data[i];
-        var c32: u32 = @truncate(crc);
-        asm ("crc32b %[b], %[c]"
-            : [c] "+r" (c32),
-            : [b] "r" (byte),
-        );
-        crc = c32;
-    }
-
-    return ~@as(u32, @truncate(crc));
 }

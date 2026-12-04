@@ -45,7 +45,12 @@ impl StreamCursor {
     }
 
     pub fn from_cbor(bytes: &[u8]) -> Result<Self, ciborium::de::Error<std::io::Error>> {
-        ciborium::from_reader(bytes)
+        let mut rdr = bytes;
+        let cursor: Self = ciborium::from_reader(&mut rdr)?;
+        if !rdr.is_empty() {
+            return Err(ciborium::de::Error::Syntax(bytes.len() - rdr.len()));
+        }
+        Ok(cursor)
     }
 
     pub fn blake3_hex(&self) -> String {

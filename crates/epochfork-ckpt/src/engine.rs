@@ -4,18 +4,71 @@
 use crate::manifest::{BranchHead, CheckpointManifest, TensorChunkMeta, TensorCodec, TensorDtype};
 use crossbeam_channel::{bounded, Sender};
 use epochfork_core::{
-    crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16, delta_encode_fp32,
-    KernelError, StreamCursor,
+    atomic_replace, atomic_write_bytes, crc32c, delta_decode_bf16, delta_decode_fp32,
+    delta_encode_bf16, delta_encode_fp32, unique_temp_path, validate_path_component, KernelError,
+    PathSafetyError, StreamCursor,
 };
 use epochfork_cuda::{CudaContextHandle, CudaError};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use thiserror::Error;
+
+static REWRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct StreamSyncGuard<'a> {
+    stream: &'a epochfork_cuda::CudaStream,
+    armed: bool,
+}
+
+impl<'a> StreamSyncGuard<'a> {
+    fn new(stream: &'a epochfork_cuda::CudaStream) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stream.synchronize();
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CkptError {
@@ -43,6 +96,8 @@ pub enum CkptError {
     BackgroundFailure(String),
     #[error("invalid tensor descriptor for '{0}': {1}")]
     InvalidTensor(String, String),
+    #[error("unsafe path: {0}")]
+    PathSafety(#[from] PathSafetyError),
 }
 
 #[derive(Debug, Clone)]
@@ -94,13 +149,49 @@ pub fn data_filename(step: u64) -> String {
     format!("step_{step:08}.epckpt")
 }
 
+/// Opaque, private-field descriptor for a caller-owned raw CUDA device pointer.
+///
+/// Construct exclusively via [`TensorSource::from_raw_cuda_ptr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawCudaPtr {
+    device_ordinal: i32,
+    ptr: u64,
+    byte_len: usize,
+}
+
+impl RawCudaPtr {
+    pub fn device_ordinal(&self) -> i32 {
+        self.device_ordinal
+    }
+
+    pub fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+}
+
 pub enum TensorSource {
     Host(Vec<u8>),
-    CudaPtr {
-        device_ordinal: i32,
-        ptr: u64,
-        byte_len: usize,
-    },
+    CudaPtr(RawCudaPtr),
+}
+
+impl TensorSource {
+    /// Wraps a raw CUDA device pointer (e.g. from a PyTorch tensor's `data_ptr()`).
+    ///
+    /// # Safety
+    /// Caller must guarantee that `ptr` is a valid CUDA device pointer on `device_ordinal`
+    /// covering at least `byte_len` readable bytes that remain alive and unmodified until
+    /// `AsyncCheckpointer::save_async` completes its Stage 1 D2H snapshot.
+    pub unsafe fn from_raw_cuda_ptr(device_ordinal: i32, ptr: u64, byte_len: usize) -> Self {
+        Self::CudaPtr(RawCudaPtr {
+            device_ordinal,
+            ptr,
+            byte_len,
+        })
+    }
 }
 
 pub struct TensorInput {
@@ -242,6 +333,24 @@ fn decode_tensor_payload(
     compressed: &[u8],
     base_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>, CkptError> {
+    let expected_bytes = meta
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .and_then(|n| n.checked_mul(meta.dtype.elem_bytes()))
+        .ok_or_else(|| {
+            CkptError::InvalidTensor(meta.name.clone(), "shape * elem_bytes overflow".into())
+        })?;
+    if meta.raw_len != expected_bytes as u64 {
+        return Err(CkptError::InvalidTensor(
+            meta.name.clone(),
+            format!(
+                "raw_len ({}) != shape/dtype byte size ({expected_bytes})",
+                meta.raw_len
+            ),
+        ));
+    }
+
     let actual_crc = crc32c(0, compressed);
     if actual_crc != meta.crc32c {
         return Err(CkptError::ChecksumMismatch {
@@ -250,12 +359,34 @@ fn decode_tensor_payload(
             actual: actual_crc,
         });
     }
-    let decompressed = zstd::bulk::decompress(compressed, meta.raw_len as usize)
+
+    let max_read = (expected_bytes as u64).checked_add(1).ok_or_else(|| {
+        CkptError::InvalidTensor(meta.name.clone(), "expected_bytes + 1 overflow".into())
+    })?;
+    let decoder =
+        zstd::stream::Decoder::new(compressed).map_err(|e| CkptError::Zstd(e.to_string()))?;
+    let mut decompressed = Vec::new();
+    decoder
+        .take(max_read)
+        .read_to_end(&mut decompressed)
         .map_err(|e| CkptError::Zstd(e.to_string()))?;
+    if decompressed.len() != expected_bytes {
+        return Err(CkptError::Zstd(format!(
+            "decompressed size mismatch for '{}': expected {expected_bytes} bytes, got {}",
+            meta.name,
+            decompressed.len()
+        )));
+    }
 
     let raw = match (meta.dtype, meta.codec) {
         (TensorDtype::Bf16, TensorCodec::OrderedFloatZeroBaseZstd) => {
-            let n = meta.raw_len as usize / 2;
+            if expected_bytes % 2 != 0 {
+                return Err(CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    format!("BF16 byte length {expected_bytes} is not divisible by 2"),
+                ));
+            }
+            let n = expected_bytes / 2;
             let zeros = vec![0u16; n];
             let mut out = vec![0u16; n];
             delta_decode_bf16(&decompressed, &zeros, &mut out)?;
@@ -263,15 +394,33 @@ fn decode_tensor_payload(
         }
         (TensorDtype::Bf16, TensorCodec::OrderedFloatDeltaZstd) => {
             let b_raw = base_raw.ok_or_else(|| {
-                CkptError::InvalidTensor(meta.name.clone(), "missing base tensor for delta decode".into())
+                CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    "missing base tensor for delta decode".into(),
+                )
             })?;
+            if b_raw.len() != expected_bytes || expected_bytes % 2 != 0 {
+                return Err(CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    format!(
+                        "base tensor length ({}) incompatible with BF16 target ({expected_bytes})",
+                        b_raw.len()
+                    ),
+                ));
+            }
             let base = bytes_to_u16_vec(b_raw);
             let mut out = vec![0u16; base.len()];
             delta_decode_bf16(&decompressed, &base, &mut out)?;
             u16_vec_to_bytes(&out)
         }
         (TensorDtype::Fp32, TensorCodec::OrderedFloatZeroBaseZstd) => {
-            let n = meta.raw_len as usize / 4;
+            if expected_bytes % 4 != 0 {
+                return Err(CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    format!("FP32 byte length {expected_bytes} is not divisible by 4"),
+                ));
+            }
+            let n = expected_bytes / 4;
             let zeros = vec![0u32; n];
             let mut out = vec![0u32; n];
             delta_decode_fp32(&decompressed, &zeros, &mut out)?;
@@ -279,8 +428,20 @@ fn decode_tensor_payload(
         }
         (TensorDtype::Fp32, TensorCodec::OrderedFloatDeltaZstd) => {
             let b_raw = base_raw.ok_or_else(|| {
-                CkptError::InvalidTensor(meta.name.clone(), "missing base tensor for delta decode".into())
+                CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    "missing base tensor for delta decode".into(),
+                )
             })?;
+            if b_raw.len() != expected_bytes || expected_bytes % 4 != 0 {
+                return Err(CkptError::InvalidTensor(
+                    meta.name.clone(),
+                    format!(
+                        "base tensor length ({}) incompatible with FP32 target ({expected_bytes})",
+                        b_raw.len()
+                    ),
+                ));
+            }
             let base = bytes_to_u32_vec(b_raw);
             let mut out = vec![0u32; base.len()];
             delta_decode_fp32(&decompressed, &base, &mut out)?;
@@ -290,7 +451,10 @@ fn decode_tensor_payload(
         _ => {
             return Err(CkptError::InvalidTensor(
                 meta.name.clone(),
-                format!("unsupported dtype/codec pair {:?}/{:?}", meta.dtype, meta.codec),
+                format!(
+                    "unsupported dtype/codec pair {:?}/{:?}",
+                    meta.dtype, meta.codec
+                ),
             ))
         }
     };
@@ -307,20 +471,7 @@ fn decode_tensor_payload(
 fn atomic_write_cbor<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), CkptError> {
     let mut bytes = Vec::new();
     ciborium::into_writer(value, &mut bytes).map_err(|e| CkptError::Cbor(e.to_string()))?;
-    let tmp = path.with_extension("cbor.tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    // On Windows, `fs::rename` replaces existing destination via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
-    // on modern Rust std, with explicit remove+rename fallback if needed.
-    if let Err(_) = fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path)?;
-    }
+    atomic_write_bytes(path, &bytes)?;
     Ok(())
 }
 
@@ -336,6 +487,9 @@ pub struct AsyncCheckpointer {
 
 impl AsyncCheckpointer {
     pub fn open(cfg: CkptConfig) -> Result<Self, CkptError> {
+        validate_path_component("run_id", &cfg.run_id)?;
+        validate_path_component("branch", &cfg.branch)?;
+
         let bdir = cfg.branch_dir();
         fs::create_dir_all(bdir.join("steps"))?;
 
@@ -357,8 +511,12 @@ impl AsyncCheckpointer {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WorkerMsg::Save(job) => {
+                            if err_bg.lock().unwrap().is_some() {
+                                continue;
+                            }
                             let is_base = job.force_base
                                 || active_base_step.is_none()
+                                || active_base_step == Some(job.step)
                                 || saves_since_base >= cfg_bg.base_interval.max(1);
 
                             match write_job_atomic(
@@ -398,8 +556,7 @@ impl AsyncCheckpointer {
                         WorkerMsg::Shutdown => break,
                     }
                 }
-            })
-            .expect("failed to spawn epochfork-ckpt writer thread");
+            })?;
 
         Ok(Self {
             cfg,
@@ -429,7 +586,14 @@ impl AsyncCheckpointer {
         }
 
         let t0 = Instant::now();
-        let tile_bytes = self.cfg.pinned_tile_mb.max(4) * 1024 * 1024;
+        let tile_bytes = self
+            .cfg
+            .pinned_tile_mb
+            .max(4)
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| {
+                CkptError::InvalidTensor("__config__".into(), "pinned_tile_mb overflow".into())
+            })?;
         let mut captured = Vec::with_capacity(tensors.len());
 
         for t in tensors {
@@ -450,42 +614,65 @@ impl AsyncCheckpointer {
                     }
                     bytes
                 }
-                TensorSource::CudaPtr {
-                    device_ordinal,
-                    ptr,
-                    byte_len,
-                } => {
+                TensorSource::CudaPtr(raw) => {
+                    let device_ordinal = raw.device_ordinal;
+                    let ptr = raw.ptr;
+                    let byte_len = raw.byte_len;
                     if byte_len != expected_bytes {
                         return Err(CkptError::InvalidTensor(
                             t.name,
                             format!("cuda len {byte_len} != expected {expected_bytes}"),
                         ));
                     }
-                    if !self.cuda_ctxs.contains_key(&device_ordinal) {
-                        let ctx = CudaContextHandle::retain_primary(device_ordinal)?;
-                        let stream = ctx.create_stream()?;
-                        self.cuda_ctxs.insert(device_ordinal, (ctx, stream));
-                    }
-                    let (ctx, stream) = self.cuda_ctxs.get(&device_ordinal).unwrap();
-
                     if byte_len == 0 {
                         Vec::new()
                     } else {
+                        let byte_len_u64 = u64::try_from(byte_len).map_err(|_| {
+                            CkptError::InvalidTensor(
+                                t.name.clone(),
+                                "cuda byte_len overflows u64".into(),
+                            )
+                        })?;
+                        if ptr == 0 {
+                            return Err(CkptError::InvalidTensor(
+                                t.name,
+                                "null CUDA device pointer for non-empty tensor".into(),
+                            ));
+                        }
+                        if ptr.checked_add(byte_len_u64).is_none() {
+                            return Err(CkptError::InvalidTensor(
+                                t.name,
+                                "CUDA device pointer + byte_len overflows u64".into(),
+                            ));
+                        }
+                        if !self.cuda_ctxs.contains_key(&device_ordinal) {
+                            let ctx = CudaContextHandle::retain_primary(device_ordinal)?;
+                            let stream = ctx.create_stream()?;
+                            self.cuda_ctxs.insert(device_ordinal, (ctx, stream));
+                        }
+                        let (ctx, stream) = self.cuda_ctxs.get(&device_ordinal).unwrap();
+
                         let mut out = vec![0u8; byte_len];
                         let mut off = 0usize;
                         while off < byte_len {
                             let chunk = (byte_len - off).min(tile_bytes);
+                            let chunk_ptr = ptr.checked_add(off as u64).ok_or_else(|| {
+                                CkptError::InvalidTensor(
+                                    t.name.clone(),
+                                    "CUDA device pointer offset overflow".into(),
+                                )
+                            })?;
                             let mut pinned = ctx.alloc_pinned(chunk)?;
-                            // SAFETY: Caller supplies valid PyTorch GPU pointer for `byte_len` bytes.
+                            // SAFETY: Caller upheld `from_raw_cuda_ptr` safety contract, `ptr != 0`
+                            // and `ptr + byte_len` does not overflow, and `sync_guard` ensures
+                            // `stream.synchronize()` runs BEFORE `pinned` drops on any early error.
                             unsafe {
-                                stream.copy_raw_dtoh_async(
-                                    &mut pinned,
-                                    ptr + off as u64,
-                                    chunk,
-                                )?;
+                                stream.copy_raw_dtoh_async(&mut pinned, chunk_ptr, chunk)?;
                             }
+                            let mut sync_guard = StreamSyncGuard::new(stream);
                             let ev = stream.record_event()?;
                             ev.synchronize()?;
+                            sync_guard.disarm();
                             out[off..off + chunk].copy_from_slice(&pinned.as_slice()[..chunk]);
                             off += chunk;
                         }
@@ -554,11 +741,29 @@ fn write_job_atomic(
     let steps_dir = bdir.join("steps");
     fs::create_dir_all(&steps_dir)?;
 
-    let data_name = data_filename(job.step);
+    let data_name = {
+        let primary = data_filename(job.step);
+        if !steps_dir.join(&primary).exists() {
+            primary
+        } else {
+            loop {
+                let seq = REWRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let cand = format!("step_{:08}_r{seq}.epckpt", job.step);
+                if !steps_dir.join(&cand).exists() {
+                    break cand;
+                }
+            }
+        }
+    };
+    validate_path_component("data_file", &data_name)?;
     let data_final = steps_dir.join(&data_name);
-    let data_tmp = steps_dir.join(format!("{data_name}.tmp"));
+    let data_tmp = unique_temp_path(&data_final, "ckpt");
+    let mut tmp_guard = TempFileGuard::new(data_tmp.clone());
 
-    let file = File::create(&data_tmp)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&data_tmp)?;
     let mut writer = BufWriter::new(file);
     let mut offset = 0u64;
     let mut total_raw = 0u64;
@@ -619,16 +824,14 @@ fn write_job_atomic(
     };
 
     writer.flush()?;
-    let inner_file = writer.into_inner().map_err(|e| CkptError::Io(e.into_error()))?;
+    let inner_file = writer
+        .into_inner()
+        .map_err(|e| CkptError::Io(e.into_error()))?;
     inner_file.sync_all()?;
     drop(inner_file);
 
-    if let Err(_) = fs::rename(&data_tmp, &data_final) {
-        if data_final.exists() {
-            let _ = fs::remove_file(&data_final);
-        }
-        fs::rename(&data_tmp, &data_final)?;
-    }
+    atomic_replace(&data_tmp, &data_final)?;
+    tmp_guard.disarm();
 
     let manifest = CheckpointManifest {
         version: 1,
@@ -650,21 +853,21 @@ fn write_job_atomic(
 
     atomic_write_cbor(&manifest_path(&bdir, job.step), &manifest)?;
 
-    // Update branch HEAD atomically (preserving fork ancestry if already set)
+    // Update branch HEAD atomically (preserving fork ancestry if already set, never swallowing corruption)
     let head_path = bdir.join("HEAD.cbor");
-    let (parent_branch, forked_from_step) = if head_path.exists() {
-        fs::read(&head_path)
-            .ok()
-            .and_then(|b| ciborium::from_reader::<BranchHead, _>(&b[..]).ok())
-            .map(|h| (h.parent_branch, h.forked_from_step))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
+    let (parent_branch, forked_from_step, prev_latest) = match fs::read(&head_path) {
+        Ok(b) => {
+            let h: BranchHead =
+                ciborium::from_reader(&b[..]).map_err(|e| CkptError::Cbor(e.to_string()))?;
+            (h.parent_branch, h.forked_from_step, h.latest_step)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None, 0),
+        Err(e) => return Err(CkptError::Io(e)),
     };
     let head = BranchHead {
         run_id: cfg.run_id.clone(),
         branch: cfg.branch.clone(),
-        latest_step: job.step,
+        latest_step: prev_latest.max(job.step),
         parent_branch,
         forked_from_step,
     };
@@ -679,6 +882,9 @@ pub fn load_manifest(
     branch: &str,
     step: u64,
 ) -> Result<CheckpointManifest, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
     let bdir = branch_dir(root, run_id, branch);
     let mpath = manifest_path(&bdir, step);
     if !mpath.exists() {
@@ -688,10 +894,19 @@ pub fn load_manifest(
         });
     }
     let bytes = fs::read(&mpath)?;
-    ciborium::from_reader(&bytes[..]).map_err(|e| CkptError::Cbor(e.to_string()))
+    let manifest: CheckpointManifest =
+        ciborium::from_reader(&bytes[..]).map_err(|e| CkptError::Cbor(e.to_string()))?;
+    validate_path_component("data_file", &manifest.data_file)?;
+    if !manifest.is_base || !manifest.base_branch.is_empty() {
+        validate_path_component("base_branch", &manifest.base_branch)?;
+    }
+    Ok(manifest)
 }
 
 pub fn list_committed_steps(root: &Path, run_id: &str, branch: &str) -> Result<Vec<u64>, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
     let steps_dir = branch_dir(root, run_id, branch).join("steps");
     if !steps_dir.exists() {
         return Ok(Vec::new());
@@ -713,17 +928,74 @@ pub fn list_committed_steps(root: &Path, run_id: &str, branch: &str) -> Result<V
     Ok(steps)
 }
 
-/// Restores any committed checkpoint in O(1) hops (at most 1 Base + 1 Delta),
-/// verifying CRC32C and exact BLAKE3 digests on every restored tensor.
-pub fn restore_checkpoint(
+fn read_chunk_bytes(
+    file: &mut File,
+    file_len: u64,
+    meta: &TensorChunkMeta,
+) -> Result<Vec<u8>, CkptError> {
+    let end = meta.offset.checked_add(meta.compressed_len).ok_or_else(|| {
+        CkptError::InvalidTensor(
+            meta.name.clone(),
+            format!(
+                "chunk range overflow (offset={}, compressed_len={})",
+                meta.offset, meta.compressed_len
+            ),
+        )
+    })?;
+    if end > file_len {
+        return Err(CkptError::InvalidTensor(
+            meta.name.clone(),
+            format!(
+                "chunk range [{}..{}) exceeds data file length {}",
+                meta.offset, end, file_len
+            ),
+        ));
+    }
+    let comp_len = usize::try_from(meta.compressed_len).map_err(|_| {
+        CkptError::InvalidTensor(
+            meta.name.clone(),
+            format!("compressed_len {} overflows usize", meta.compressed_len),
+        )
+    })?;
+    let mut comp = vec![0u8; comp_len];
+    file.seek(SeekFrom::Start(meta.offset))?;
+    file.read_exact(&mut comp)?;
+    Ok(comp)
+}
+
+fn restore_checkpoint_inner(
     root: &Path,
     run_id: &str,
     branch: &str,
     step: u64,
+    allow_delta: bool,
 ) -> Result<RestoredCheckpoint, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
     let manifest = load_manifest(root, run_id, branch, step)?;
+    if !manifest.is_base && !allow_delta {
+        return Err(CkptError::InvalidTensor(
+            format!("{branch}:{step}"),
+            "referenced base checkpoint is itself a delta (chained deltas / cycles are forbidden)"
+                .into(),
+        ));
+    }
+
     let base_map: HashMap<String, Vec<u8>> = if !manifest.is_base {
-        let base_ckpt = restore_checkpoint(root, run_id, &manifest.base_branch, manifest.base_step)?;
+        if manifest.base_branch == branch && manifest.base_step == step {
+            return Err(CkptError::InvalidTensor(
+                format!("{branch}:{step}"),
+                "self-referential delta checkpoint (base_branch/base_step equals self)".into(),
+            ));
+        }
+        let base_ckpt = restore_checkpoint_inner(
+            root,
+            run_id,
+            &manifest.base_branch,
+            manifest.base_step,
+            false,
+        )?;
         base_ckpt
             .tensors
             .into_iter()
@@ -737,12 +1009,11 @@ pub fn restore_checkpoint(
         .join("steps")
         .join(&manifest.data_file);
     let mut file = File::open(&data_path)?;
+    let file_len = file.metadata()?.len();
 
     let mut restored_tensors = Vec::with_capacity(manifest.tensors.len());
     for meta in &manifest.tensors {
-        let mut comp = vec![0u8; meta.compressed_len as usize];
-        file.seek(SeekFrom::Start(meta.offset))?;
-        file.read_exact(&mut comp)?;
+        let comp = read_chunk_bytes(&mut file, file_len, meta)?;
         let base_slice = base_map.get(&meta.name).map(|v| v.as_slice());
         let raw = decode_tensor_payload(meta, &comp, base_slice)?;
         restored_tensors.push(RestoredTensor {
@@ -754,9 +1025,7 @@ pub fn restore_checkpoint(
     }
 
     let rng_blob = if let Some(ref rmeta) = manifest.rng_chunk {
-        let mut comp = vec![0u8; rmeta.compressed_len as usize];
-        file.seek(SeekFrom::Start(rmeta.offset))?;
-        file.read_exact(&mut comp)?;
+        let comp = read_chunk_bytes(&mut file, file_len, rmeta)?;
         Some(decode_tensor_payload(rmeta, &comp, None)?)
     } else {
         None
@@ -769,12 +1038,25 @@ pub fn restore_checkpoint(
     })
 }
 
+/// Restores any committed checkpoint in O(1) hops (at most 1 Base + 1 Delta),
+/// verifying CRC32C and exact BLAKE3 digests on every restored tensor.
+pub fn restore_checkpoint(
+    root: &Path,
+    run_id: &str,
+    branch: &str,
+    step: u64,
+) -> Result<RestoredCheckpoint, CkptError> {
+    restore_checkpoint_inner(root, run_id, branch, step, true)
+}
+
 pub fn verify_checkpoint(
     root: &Path,
     run_id: &str,
     branch: &str,
     step: u64,
 ) -> Result<CheckpointManifest, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
     let restored = restore_checkpoint(root, run_id, branch, step)?;
     Ok(restored.manifest)
 }

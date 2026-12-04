@@ -15,7 +15,6 @@ extern fn epfk_avx2_delta_encode_bf16(cur: [*]const u16, base: [*]const u16, out
 extern fn epfk_avx2_delta_decode_bf16(in_planes: [*]const u8, base: [*]const u16, out_cur: [*]u16, n: usize) callconv(.c) void;
 extern fn epfk_avx2_delta_encode_fp32(cur: [*]const u32, base: [*]const u32, out_planes: [*]u8, n: usize) callconv(.c) void;
 extern fn epfk_avx2_delta_decode_fp32(in_planes: [*]const u8, base: [*]const u32, out_cur: [*]u32, n: usize) callconv(.c) void;
-extern fn epfk_sse42_crc32c(seed: u32, data: [*]const u8, len: usize) callconv(.c) u32;
 
 extern fn epfk_avx512_delta_encode_bf16(cur: [*]const u16, base: [*]const u16, out_planes: [*]u8, n: usize) callconv(.c) void;
 extern fn epfk_avx512_delta_decode_bf16(in_planes: [*]const u8, base: [*]const u16, out_cur: [*]u16, n: usize) callconv(.c) void;
@@ -58,37 +57,102 @@ inline fn xgetbv0() u64 {
 
 var cached_features: std.atomic.Value(u32) = std.atomic.Value(u32).init(0xFFFF_FFFF);
 
+// Full x86-64-v3 & x86-64-v4 psABI prerequisite CPUID feature masks.
+const V3_LEAF1_ECX_MASK: u32 =
+    (1 << 0) | // SSE3
+    (1 << 9) | // SSSE3
+    (1 << 12) | // FMA
+    (1 << 13) | // CX16
+    (1 << 19) | // SSE4.1
+    (1 << 20) | // SSE4.2
+    (1 << 22) | // MOVBE
+    (1 << 23) | // POPCNT
+    (1 << 27) | // OSXSAVE
+    (1 << 28) | // AVX
+    (1 << 29); // F16C
+
+const V3_LEAF7_EBX_MASK: u32 =
+    (1 << 3) | // BMI1
+    (1 << 5) | // AVX2
+    (1 << 8); // BMI2
+
+const V3_EXT1_ECX_MASK: u32 =
+    (1 << 0) | // LAHF/SAHF
+    (1 << 5); // LZCNT
+
+const V4_LEAF7_EBX_MASK: u32 =
+    (1 << 16) | // AVX512F
+    (1 << 17) | // AVX512DQ
+    (1 << 28) | // AVX512CD
+    (1 << 30) | // AVX512BW
+    (1 << 31); // AVX512VL
+
+/// Pure feature evaluator over raw CPUID + XCR0 registers verifying full psABI prerequisites
+/// for `x86_64_v3` (`FEAT_AVX2`) and `x86_64_v4` (`FEAT_AVX512`).
+pub fn evalCpuFeatures(
+    leaf0_eax: u32,
+    leaf1_ecx: u32,
+    leaf7_ebx: u32,
+    ext0_eax: u32,
+    ext1_ecx: u32,
+    xcr0: u64,
+) u32 {
+    var flags: u32 = 0;
+    if (leaf0_eax < 1) return 0;
+
+    // ECX bit 20 = SSE4.2
+    if ((leaf1_ecx & (1 << 20)) != 0) {
+        flags |= FEAT_SSE42;
+    }
+
+    const ymm_enabled = (xcr0 & 0x6) == 0x6;
+    const zmm_enabled = (xcr0 & 0xE6) == 0xE6;
+
+    const has_v3 =
+        leaf0_eax >= 7 and
+        ext0_eax >= 0x8000_0001 and
+        ymm_enabled and
+        (leaf1_ecx & V3_LEAF1_ECX_MASK) == V3_LEAF1_ECX_MASK and
+        (leaf7_ebx & V3_LEAF7_EBX_MASK) == V3_LEAF7_EBX_MASK and
+        (ext1_ecx & V3_EXT1_ECX_MASK) == V3_EXT1_ECX_MASK;
+
+    if (has_v3) {
+        flags |= FEAT_AVX2;
+        if (zmm_enabled and (leaf7_ebx & V4_LEAF7_EBX_MASK) == V4_LEAF7_EBX_MASK) {
+            flags |= FEAT_AVX512;
+        }
+    }
+    return flags;
+}
+
 fn detectCpuFeatures() u32 {
     const cached = cached_features.load(.acquire);
     if (cached != 0xFFFF_FFFF) return cached;
 
-    var flags: u32 = 0;
     const leaf0 = cpuid(0, 0);
+    var leaf1_ecx: u32 = 0;
+    var leaf7_ebx: u32 = 0;
+    var ext0_eax: u32 = 0;
+    var ext1_ecx: u32 = 0;
+    var xcr0: u64 = 0;
+
     if (leaf0.eax >= 1) {
         const leaf1 = cpuid(1, 0);
-        // ECX bit 20 = SSE4.2
-        if ((leaf1.ecx & (1 << 20)) != 0) {
-            flags |= FEAT_SSE42;
+        leaf1_ecx = leaf1.ecx;
+        if ((leaf1_ecx & (1 << 27)) != 0) {
+            xcr0 = xgetbv0();
         }
-        // ECX bit 27 = OSXSAVE, bit 28 = AVX
-        const osxsave = (leaf1.ecx & (1 << 27)) != 0;
-        const avx = (leaf1.ecx & (1 << 28)) != 0;
-        if (osxsave and avx and leaf0.eax >= 7) {
-            const xcr0 = xgetbv0();
-            const ymm_enabled = (xcr0 & 0x6) == 0x6;
-            const zmm_enabled = (xcr0 & 0xE6) == 0xE6;
-            const leaf7 = cpuid(7, 0);
-            // EBX bit 5 = AVX2, bit 8 = BMI2
-            if (ymm_enabled and (leaf7.ebx & (1 << 5)) != 0 and (leaf7.ebx & (1 << 8)) != 0) {
-                flags |= FEAT_AVX2;
-            }
-            // EBX bit 16 = AVX512F, bit 30 = AVX512BW, bit 31 = AVX512VL
-            const avx512_bits: u32 = (1 << 16) | (1 << 30) | (1 << 31);
-            if (zmm_enabled and (leaf7.ebx & avx512_bits) == avx512_bits) {
-                flags |= FEAT_AVX512;
-            }
+        if (leaf0.eax >= 7) {
+            leaf7_ebx = cpuid(7, 0).ebx;
+        }
+        const ext0 = cpuid(0x8000_0000, 0);
+        ext0_eax = ext0.eax;
+        if (ext0_eax >= 0x8000_0001) {
+            ext1_ecx = cpuid(0x8000_0001, 0).ecx;
         }
     }
+
+    const flags = evalCpuFeatures(leaf0.eax, leaf1_ecx, leaf7_ebx, ext0_eax, ext1_ecx, xcr0);
     cached_features.store(flags, .release);
     return flags;
 }
@@ -284,6 +348,33 @@ pub export fn epfk_scalar_crc32c(seed: u32, data: [*]const u8, len: usize) callc
     return ~crc;
 }
 
+/// Hardware SSE4.2 CRC32C compiled in baseline x86_64 (zero VEX/EVEX/BMI instructions)
+/// and dispatched strictly when `FEAT_SSE42` is present.
+pub export fn epfk_sse42_crc32c(seed: u32, data: [*]const u8, len: usize) callconv(.c) u32 {
+    var crc: u64 = ~@as(u64, seed) & 0xFFFF_FFFF;
+    var i: usize = 0;
+
+    while (i + 8 <= len) : (i += 8) {
+        const word = std.mem.readInt(u64, data[i..][0..8], .little);
+        asm ("crc32q %[w], %[c]"
+            : [c] "+r" (crc),
+            : [w] "r" (word),
+        );
+    }
+
+    while (i < len) : (i += 1) {
+        const byte: u8 = data[i];
+        var c32: u32 = @truncate(crc);
+        asm ("crc32b %[b], %[c]"
+            : [c] "+r" (c32),
+            : [b] "r" (byte),
+        );
+        crc = c32;
+    }
+
+    return ~@as(u32, @truncate(crc));
+}
+
 pub export fn epfk_crc32c(seed: u32, data: [*]const u8, len: usize) callconv(.c) u32 {
     if ((detectCpuFeatures() & FEAT_SSE42) != 0) {
         return epfk_sse42_crc32c(seed, data, len);
@@ -308,7 +399,7 @@ pub export fn epfk_pack_bfd(
     scratch_rem: [*]u32,
     scratch_idx: [*]u32,
 ) callconv(.c) usize {
-    if (n_docs == 0 or seq_len == 0) return 0;
+    if (n_docs == 0 or seq_len == 0 or n_docs > std.math.maxInt(u32)) return 0;
 
     for (0..n_docs) |i| {
         scratch_idx[i] = @intCast(i);
@@ -335,7 +426,7 @@ pub export fn epfk_pack_bfd(
 
         for (0..n_bins) |b| {
             const rem = scratch_rem[b];
-            if (rem >= len and rem < best_rem) {
+            if (rem >= len and (best_bin == n_bins or rem < best_rem)) {
                 best_rem = rem;
                 best_bin = b;
                 if (rem == len) break; // exact fit
@@ -574,4 +665,56 @@ test "MinHash and 13-gram hashing are deterministic and sensitive to token edits
     var ng: [4]u64 = undefined;
     const count = epfk_ngram_hashes(&a, a.len, 13, &ng);
     try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "evalCpuFeatures requires full x86_64_v3 and x86_64_v4 prerequisites" {
+    const full_l1 = V3_LEAF1_ECX_MASK;
+    const full_l7 = V3_LEAF7_EBX_MASK | V4_LEAF7_EBX_MASK;
+    const full_ext1 = V3_EXT1_ECX_MASK;
+    const full_xcr0: u64 = 0xE6;
+
+    const all = evalCpuFeatures(7, full_l1, full_l7, 0x8000_0001, full_ext1, full_xcr0);
+    try std.testing.expectEqual(FEAT_SSE42 | FEAT_AVX2 | FEAT_AVX512, all);
+
+    // Clearing any single v3 prerequisite must clear BOTH FEAT_AVX2 and FEAT_AVX512.
+    const v3_l1_bits = [_]u5{ 0, 9, 12, 13, 19, 20, 22, 23, 27, 28, 29 };
+    for (v3_l1_bits) |bit| {
+        const f = evalCpuFeatures(7, full_l1 & ~(@as(u32, 1) << bit), full_l7, 0x8000_0001, full_ext1, full_xcr0);
+        try std.testing.expectEqual(@as(u32, 0), f & (FEAT_AVX2 | FEAT_AVX512));
+    }
+    const v3_l7_bits = [_]u5{ 3, 5, 8 };
+    for (v3_l7_bits) |bit| {
+        const f = evalCpuFeatures(7, full_l1, full_l7 & ~(@as(u32, 1) << bit), 0x8000_0001, full_ext1, full_xcr0);
+        try std.testing.expectEqual(@as(u32, 0), f & (FEAT_AVX2 | FEAT_AVX512));
+    }
+    const v3_ext_bits = [_]u5{ 0, 5 };
+    for (v3_ext_bits) |bit| {
+        const f = evalCpuFeatures(7, full_l1, full_l7, 0x8000_0001, full_ext1 & ~(@as(u32, 1) << bit), full_xcr0);
+        try std.testing.expectEqual(@as(u32, 0), f & (FEAT_AVX2 | FEAT_AVX512));
+    }
+    // Missing extended leaf or YMM state clears v3/v4.
+    try std.testing.expectEqual(FEAT_SSE42, evalCpuFeatures(7, full_l1, full_l7, 0x8000_0000, full_ext1, full_xcr0));
+    try std.testing.expectEqual(FEAT_SSE42, evalCpuFeatures(7, full_l1, full_l7, 0x8000_0001, full_ext1, 0x02));
+
+    // Clearing any single v4 prerequisite clears FEAT_AVX512 while keeping FEAT_AVX2.
+    const v4_l7_bits = [_]u5{ 16, 17, 28, 30, 31 };
+    for (v4_l7_bits) |bit| {
+        const f = evalCpuFeatures(7, full_l1, full_l7 & ~(@as(u32, 1) << bit), 0x8000_0001, full_ext1, full_xcr0);
+        try std.testing.expectEqual(FEAT_SSE42 | FEAT_AVX2, f);
+    }
+    try std.testing.expectEqual(FEAT_SSE42 | FEAT_AVX2, evalCpuFeatures(7, full_l1, full_l7, 0x8000_0001, full_ext1, 0x06));
+}
+
+test "epfk_pack_bfd handles u32::MAX seq_len with zero-length docs and guards n_docs > u32::MAX" {
+    const zero_lens = [_]u32{ 0, 0, 0 };
+    var bins: [3]u32 = undefined;
+    var rem: [3]u32 = undefined;
+    var idx: [3]u32 = undefined;
+    const nb = epfk_pack_bfd(&zero_lens, 3, std.math.maxInt(u32), &bins, &rem, &idx);
+    try std.testing.expectEqual(@as(usize, 1), nb);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 0, 0 }, &bins);
+
+    // Must return 0 immediately without dereferencing pointers when n_docs > u32::MAX
+    const huge: usize = @as(usize, std.math.maxInt(u32)) + 1;
+    try std.testing.expectEqual(@as(usize, 0), epfk_pack_bfd(&zero_lens, huge, 1024, &bins, &rem, &idx));
 }

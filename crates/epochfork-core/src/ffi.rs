@@ -234,20 +234,35 @@ pub fn delta_decode_fp32(
     Ok(())
 }
 
-/// Best-Fit Decreasing sequence bin packing (zero-pad FlashAttention packing).
-/// Returns `(num_bins, bin_ids)` where `bin_ids[i]` is the bin assigned to `doc_lens[i]`.
-pub fn pack_bfd(doc_lens: &[u32], seq_len: u32) -> Result<(usize, Vec<u32>), KernelError> {
+pub(crate) fn validate_pack_bfd_bounds(n: usize, seq_len: u32) -> Result<(), KernelError> {
     if seq_len == 0 {
         return Err(KernelError::InvalidArg("seq_len must be > 0".into()));
     }
+    if n > u32::MAX as usize {
+        return Err(KernelError::InvalidArg(format!(
+            "doc_lens.len()={n} exceeds u32::MAX"
+        )));
+    }
+    Ok(())
+}
+
+/// Best-Fit Decreasing sequence bin packing (zero-pad FlashAttention packing).
+/// Returns `(num_bins, bin_ids)` where `bin_ids[i]` is the bin assigned to `doc_lens[i]`.
+pub fn pack_bfd(doc_lens: &[u32], seq_len: u32) -> Result<(usize, Vec<u32>), KernelError> {
     let n = doc_lens.len();
+    validate_pack_bfd_bounds(n, seq_len)?;
+    if let Some((idx, &len)) = doc_lens.iter().enumerate().find(|(_, &l)| l > seq_len) {
+        return Err(KernelError::InvalidArg(format!(
+            "doc_lens[{idx}]={len} exceeds seq_len={seq_len}"
+        )));
+    }
     if n == 0 {
         return Ok((0, Vec::new()));
     }
     let mut bin_ids = vec![0u32; n];
     let mut scratch_rem = vec![0u32; n];
     let mut scratch_idx = vec![0u32; n];
-    // SAFETY: All scratch buffers have length `n == doc_lens.len()`.
+    // SAFETY: All scratch buffers have length `n == doc_lens.len() <= u32::MAX`.
     let n_bins = unsafe {
         epfk_pack_bfd(
             doc_lens.as_ptr(),

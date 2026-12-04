@@ -22,9 +22,12 @@ pub const HEADER_SIZE: usize = 64;
 pub const FOOTER_SIZE: usize = 48;
 pub const BLOCK_ENTRY_SIZE: usize = 24;
 pub const DEFAULT_BLOCK_TOKENS: u32 = 65_536;
+/// Safe upper bound on tokens per block (64M tokens => <= 256 MiB raw u32 payload, well below `u32::MAX / 4`).
+pub const MAX_BLOCK_TOKENS: u32 = 64 * 1024 * 1024;
 
 pub const FLAG_ZSTD: u32 = 1 << 0;
 pub const FLAG_U16_TOKENS: u32 = 1 << 1;
+const KNOWN_FLAGS: u32 = FLAG_ZSTD | FLAG_U16_TOKENS;
 
 #[derive(Debug, Error)]
 pub enum ShardError {
@@ -36,6 +39,10 @@ pub enum ShardError {
     InvalidHeader,
     #[error("corrupt shard footer or magic")]
     InvalidFooter,
+    #[error("corrupt shard structure: {0}")]
+    Corrupt(String),
+    #[error("invalid shard configuration: {0}")]
+    InvalidConfig(String),
     #[error("block {block_idx} CRC32C mismatch: expected {expected:#010x}, got {actual:#010x}")]
     ChecksumMismatch {
         block_idx: usize,
@@ -46,6 +53,8 @@ pub enum ShardError {
     MerkleMismatch,
     #[error("document index {doc_id} out of bounds (doc_count={doc_count})")]
     DocOutOfBounds { doc_id: u64, doc_count: u64 },
+    #[error("block index {block_idx} out of bounds (block_count={block_count})")]
+    BlockOutOfBounds { block_idx: usize, block_count: usize },
     #[error("zstd codec error: {0}")]
     Codec(String),
 }
@@ -85,10 +94,18 @@ impl ShardHeader {
         if version != FORMAT_VERSION {
             return Err(ShardError::InvalidHeader);
         }
+        let flags = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        if (flags & !KNOWN_FLAGS) != 0 {
+            return Err(ShardError::InvalidHeader);
+        }
+        let block_tokens = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        if block_tokens == 0 || block_tokens > MAX_BLOCK_TOKENS {
+            return Err(ShardError::InvalidHeader);
+        }
         Ok(Self {
             version,
-            flags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-            block_tokens: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            flags,
+            block_tokens,
             block_count: u32::from_le_bytes(b[20..24].try_into().unwrap()),
             doc_count: u64::from_le_bytes(b[24..32].try_into().unwrap()),
             token_count: u64::from_le_bytes(b[32..40].try_into().unwrap()),
@@ -163,12 +180,25 @@ impl Default for ShardWriteConfig {
     }
 }
 
+fn checked_index_len_u64(doc_count: u64) -> Option<u64> {
+    // (doc_count + 1) * 8 (offsets) + doc_count * (2 + 4 + 8) (domains, quality, hashes)
+    // = doc_count * 22 + 8
+    doc_count.checked_mul(22)?.checked_add(8)
+}
+
 /// Writes an immutable 64B-aligned `.epfk` shard and returns its 32-byte BLAKE3 Merkle root.
 pub fn write_shard(
     path: &Path,
     docs: &[(&[u32], DocMeta)],
     cfg: &ShardWriteConfig,
 ) -> Result<[u8; 32], ShardError> {
+    if cfg.block_tokens == 0 || cfg.block_tokens > MAX_BLOCK_TOKENS {
+        return Err(ShardError::InvalidConfig(format!(
+            "block_tokens ({}) must be in 1..={MAX_BLOCK_TOKENS}",
+            cfg.block_tokens
+        )));
+    }
+
     let mut all_tokens: Vec<u32> = Vec::new();
     let mut doc_offsets: Vec<u64> = Vec::with_capacity(docs.len() + 1);
     let mut doc_domains: Vec<u16> = Vec::with_capacity(docs.len());
@@ -199,7 +229,7 @@ pub fn write_shard(
         flags |= FLAG_U16_TOKENS;
     }
 
-    let block_tokens = cfg.block_tokens.max(1024) as usize;
+    let block_tokens = cfg.block_tokens as usize;
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
 
@@ -229,14 +259,33 @@ pub fn write_shard(
             raw_bytes.clone()
         };
 
+        let compressed_len = u32::try_from(payload.len()).map_err(|_| {
+            ShardError::InvalidConfig(format!(
+                "compressed block length ({}) overflows u32",
+                payload.len()
+            ))
+        })?;
+        let raw_len = u32::try_from(raw_bytes.len()).map_err(|_| {
+            ShardError::InvalidConfig(format!(
+                "raw block length ({}) overflows u32",
+                raw_bytes.len()
+            ))
+        })?;
+        let token_count = u32::try_from(chunk.len()).map_err(|_| {
+            ShardError::InvalidConfig(format!(
+                "block token_count ({}) overflows u32",
+                chunk.len()
+            ))
+        })?;
+
         let crc = crc32c(0, &payload);
         block_merkle.update(&payload);
 
         let entry = BlockEntry {
             offset: cur_offset,
-            compressed_len: payload.len() as u32,
-            raw_len: raw_bytes.len() as u32,
-            token_count: chunk.len() as u32,
+            compressed_len,
+            raw_len,
+            token_count,
             crc32c: crc,
         };
         writer.write_all(&payload)?;
@@ -250,6 +299,10 @@ pub fn write_shard(
         }
         blocks.push(entry);
     }
+
+    let block_count = u32::try_from(blocks.len()).map_err(|_| {
+        ShardError::InvalidConfig(format!("block_count ({}) overflows u32", blocks.len()))
+    })?;
 
     let index_offset = cur_offset;
     let mut index_buf = Vec::with_capacity(
@@ -286,8 +339,8 @@ pub fn write_shard(
     let header = ShardHeader {
         version: FORMAT_VERSION,
         flags,
-        block_tokens: block_tokens as u32,
-        block_count: blocks.len() as u32,
+        block_tokens: cfg.block_tokens,
+        block_count,
         doc_count: docs.len() as u64,
         token_count: all_tokens.len() as u64,
         index_offset,
@@ -310,7 +363,9 @@ pub fn write_shard(
     writer.flush()?;
 
     // Write finalized header at offset 0 and sync to disk
-    let mut file = writer.into_inner().map_err(|e| ShardError::StdIo(e.into_error()))?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| ShardError::StdIo(e.into_error()))?;
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header_bytes)?;
@@ -343,18 +398,43 @@ impl ShardReader {
         io.read_exact_at(0, &mut hbuf)?;
         let header = ShardHeader::from_bytes(&hbuf)?;
 
+        let footer_offset = file_len - FOOTER_SIZE as u64;
         let mut fbuf = [0u8; FOOTER_SIZE];
-        io.read_exact_at(file_len - FOOTER_SIZE as u64, &mut fbuf)?;
+        io.read_exact_at(footer_offset, &mut fbuf)?;
         let block_table_offset = u64::from_le_bytes(fbuf[0..8].try_into().unwrap());
         if fbuf[8..16] != FOOTER_MAGIC {
             return Err(ShardError::InvalidFooter);
         }
         let merkle_root: [u8; 32] = fbuf[16..48].try_into().unwrap();
 
-        let bt_bytes_len = header.block_count as usize * BLOCK_ENTRY_SIZE;
-        if block_table_offset + bt_bytes_len as u64 > file_len - FOOTER_SIZE as u64 {
+        // Checked arithmetic & strict region ordering BEFORE allocating any table buffers:
+        // HEADER_SIZE <= index_offset <= index_offset + idx_len <= block_table_offset
+        //             <= block_table_offset + bt_bytes_len <= file_len - FOOTER_SIZE
+        let bt_bytes_len_u64 = (header.block_count as u64)
+            .checked_mul(BLOCK_ENTRY_SIZE as u64)
+            .ok_or(ShardError::InvalidFooter)?;
+        let bt_end = block_table_offset
+            .checked_add(bt_bytes_len_u64)
+            .ok_or(ShardError::InvalidFooter)?;
+
+        let idx_len_u64 = checked_index_len_u64(header.doc_count).ok_or(ShardError::InvalidFooter)?;
+        let idx_end = header
+            .index_offset
+            .checked_add(idx_len_u64)
+            .ok_or(ShardError::InvalidFooter)?;
+
+        if (HEADER_SIZE as u64) > header.index_offset
+            || idx_end > block_table_offset
+            || bt_end > footer_offset
+        {
             return Err(ShardError::InvalidFooter);
         }
+
+        let bt_bytes_len =
+            usize::try_from(bt_bytes_len_u64).map_err(|_| ShardError::InvalidFooter)?;
+        let idx_len = usize::try_from(idx_len_u64).map_err(|_| ShardError::InvalidFooter)?;
+        let dc = usize::try_from(header.doc_count).map_err(|_| ShardError::InvalidFooter)?;
+
         let mut bt_buf = vec![0u8; bt_bytes_len];
         io.read_exact_at(block_table_offset, &mut bt_buf)?;
         let blocks: Vec<BlockEntry> = bt_buf
@@ -362,33 +442,116 @@ impl ShardReader {
             .map(BlockEntry::from_bytes)
             .collect();
 
-        let dc = header.doc_count as usize;
-        let idx_len = (dc + 1) * 8 + dc * 2 + dc * 4 + dc * 8;
-        if header.index_offset + idx_len as u64 > block_table_offset {
-            return Err(ShardError::InvalidFooter);
+        // Validate every BlockEntry before any block read allocates.
+        let tok_width: u64 = if header.is_u16_tokens() { 2 } else { 4 };
+        let mut sum_tokens: u64 = 0;
+        for (idx, entry) in blocks.iter().enumerate() {
+            if entry.offset < HEADER_SIZE as u64 {
+                return Err(ShardError::Corrupt(format!(
+                    "block {idx} offset {} precedes header end ({HEADER_SIZE})",
+                    entry.offset
+                )));
+            }
+            let entry_end = entry
+                .offset
+                .checked_add(entry.compressed_len as u64)
+                .ok_or_else(|| ShardError::Corrupt(format!("block {idx} end offset overflow")))?;
+            if entry_end > header.index_offset {
+                return Err(ShardError::Corrupt(format!(
+                    "block {idx} end ({entry_end}) exceeds index_offset ({})",
+                    header.index_offset
+                )));
+            }
+            if entry.token_count == 0 || entry.token_count > header.block_tokens {
+                return Err(ShardError::Corrupt(format!(
+                    "block {idx} token_count ({}) not in 1..={}",
+                    entry.token_count, header.block_tokens
+                )));
+            }
+            if idx + 1 < blocks.len() && entry.token_count != header.block_tokens {
+                return Err(ShardError::Corrupt(format!(
+                    "non-final block {idx} token_count ({}) != block_tokens ({})",
+                    entry.token_count, header.block_tokens
+                )));
+            }
+            let expected_raw = (entry.token_count as u64)
+                .checked_mul(tok_width)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| ShardError::Corrupt(format!("block {idx} raw_len overflow")))?;
+            if entry.raw_len != expected_raw {
+                return Err(ShardError::Corrupt(format!(
+                    "block {idx} raw_len ({}) != token_count * {tok_width} ({expected_raw})",
+                    entry.raw_len
+                )));
+            }
+            if !header.is_zstd() && entry.compressed_len != entry.raw_len {
+                return Err(ShardError::Corrupt(format!(
+                    "uncompressed block {idx} compressed_len ({}) != raw_len ({})",
+                    entry.compressed_len, entry.raw_len
+                )));
+            }
+            sum_tokens = sum_tokens
+                .checked_add(entry.token_count as u64)
+                .ok_or_else(|| ShardError::Corrupt("block token_count sum overflow".into()))?;
         }
+        if sum_tokens != header.token_count {
+            return Err(ShardError::Corrupt(format!(
+                "sum of block token counts ({sum_tokens}) != header.token_count ({})",
+                header.token_count
+            )));
+        }
+
         let mut idx_buf = vec![0u8; idx_len];
         io.read_exact_at(header.index_offset, &mut idx_buf)?;
 
         let mut cursor = 0usize;
         let mut doc_offsets = Vec::with_capacity(dc + 1);
         for _ in 0..=dc {
-            doc_offsets.push(u64::from_le_bytes(idx_buf[cursor..cursor + 8].try_into().unwrap()));
+            doc_offsets.push(u64::from_le_bytes(
+                idx_buf[cursor..cursor + 8].try_into().unwrap(),
+            ));
             cursor += 8;
         }
+        if doc_offsets[0] != 0 {
+            return Err(ShardError::Corrupt(format!(
+                "doc_offsets[0] must be 0, got {}",
+                doc_offsets[0]
+            )));
+        }
+        for (i, w) in doc_offsets.windows(2).enumerate() {
+            if w[0] > w[1] {
+                return Err(ShardError::Corrupt(format!(
+                    "non-monotonic doc_offsets at doc {i}: {} > {}",
+                    w[0], w[1]
+                )));
+            }
+        }
+        if doc_offsets[dc] != header.token_count {
+            return Err(ShardError::Corrupt(format!(
+                "doc_offsets[{dc}] ({}) != header.token_count ({})",
+                doc_offsets[dc], header.token_count
+            )));
+        }
+
         let mut doc_domains = Vec::with_capacity(dc);
         for _ in 0..dc {
-            doc_domains.push(u16::from_le_bytes(idx_buf[cursor..cursor + 2].try_into().unwrap()));
+            doc_domains.push(u16::from_le_bytes(
+                idx_buf[cursor..cursor + 2].try_into().unwrap(),
+            ));
             cursor += 2;
         }
         let mut doc_quality = Vec::with_capacity(dc);
         for _ in 0..dc {
-            doc_quality.push(f32::from_le_bytes(idx_buf[cursor..cursor + 4].try_into().unwrap()));
+            doc_quality.push(f32::from_le_bytes(
+                idx_buf[cursor..cursor + 4].try_into().unwrap(),
+            ));
             cursor += 4;
         }
         let mut doc_hashes = Vec::with_capacity(dc);
         for _ in 0..dc {
-            doc_hashes.push(u64::from_le_bytes(idx_buf[cursor..cursor + 8].try_into().unwrap()));
+            doc_hashes.push(u64::from_le_bytes(
+                idx_buf[cursor..cursor + 8].try_into().unwrap(),
+            ));
             cursor += 8;
         }
 
@@ -413,6 +576,10 @@ impl ShardReader {
         self.header.doc_count
     }
 
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub fn doc_len(&self, doc_id: u64) -> Result<u32, ShardError> {
         if doc_id >= self.header.doc_count {
             return Err(ShardError::DocOutOfBounds {
@@ -421,7 +588,16 @@ impl ShardReader {
             });
         }
         let i = doc_id as usize;
-        Ok((self.doc_offsets[i + 1] - self.doc_offsets[i]) as u32)
+        let len_u64 = self.doc_offsets[i + 1]
+            .checked_sub(self.doc_offsets[i])
+            .ok_or_else(|| {
+                ShardError::Corrupt(format!("non-monotonic doc_offsets for doc {doc_id}"))
+            })?;
+        u32::try_from(len_u64).map_err(|_| {
+            ShardError::Corrupt(format!(
+                "document {doc_id} length ({len_u64}) exceeds u32::MAX"
+            ))
+        })
     }
 
     pub fn doc_meta(&self, doc_id: u64) -> Result<DocMeta, ShardError> {
@@ -439,8 +615,15 @@ impl ShardReader {
         })
     }
 
-    fn decode_block_payload(&self, block_idx: usize, payload: &[u8]) -> Result<Vec<u32>, ShardError> {
-        let entry = self.blocks[block_idx];
+    fn decode_block_payload(
+        &self,
+        block_idx: usize,
+        payload: &[u8],
+    ) -> Result<Vec<u32>, ShardError> {
+        let entry = *self.blocks.get(block_idx).ok_or(ShardError::BlockOutOfBounds {
+            block_idx,
+            block_count: self.blocks.len(),
+        })?;
         let actual = crc32c(0, payload);
         if actual != entry.crc32c {
             return Err(ShardError::ChecksumMismatch {
@@ -449,12 +632,21 @@ impl ShardReader {
                 actual,
             });
         }
+        let expected_raw_len = entry.raw_len as usize;
         let raw = if self.header.is_zstd() {
-            zstd::bulk::decompress(payload, entry.raw_len as usize)
+            // `entry.raw_len` is pre-validated in `open()` against `token_count * tok_width <= MAX_BLOCK_TOKENS * 4`.
+            zstd::bulk::decompress(payload, expected_raw_len)
                 .map_err(|e| ShardError::Codec(e.to_string()))?
         } else {
             payload.to_vec()
         };
+        if raw.len() != expected_raw_len {
+            return Err(ShardError::Corrupt(format!(
+                "block {block_idx} decoded byte length ({}) != declared raw_len ({expected_raw_len})",
+                raw.len()
+            )));
+        }
+
         let mut out = Vec::with_capacity(entry.token_count as usize);
         if self.header.is_u16_tokens() {
             for c in raw.chunks_exact(2) {
@@ -465,17 +657,27 @@ impl ShardReader {
                 out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
         }
+        if out.len() != entry.token_count as usize {
+            return Err(ShardError::Corrupt(format!(
+                "block {block_idx} decoded token count ({}) != declared token_count ({})",
+                out.len(),
+                entry.token_count
+            )));
+        }
         Ok(out)
     }
 
     pub fn read_block(&self, block_idx: usize) -> Result<Vec<u32>, ShardError> {
-        let entry = self.blocks[block_idx];
+        let entry = *self.blocks.get(block_idx).ok_or(ShardError::BlockOutOfBounds {
+            block_idx,
+            block_count: self.blocks.len(),
+        })?;
         let mut payload = vec![0u8; entry.compressed_len as usize];
         self.io.read_exact_at(entry.offset, &mut payload)?;
         self.decode_block_payload(block_idx, &payload)
     }
 
-    /// Reads an exact document's token sequence using batched IOCP/pread I/O when spanning blocks.
+    /// Reads an exact document's token sequence using batched overlapped/pread I/O when spanning blocks.
     pub fn read_doc_tokens(&self, doc_id: u64) -> Result<Vec<u32>, ShardError> {
         if doc_id >= self.header.doc_count {
             return Err(ShardError::DocOutOfBounds {
@@ -489,24 +691,64 @@ impl ShardReader {
         if tok_start == tok_end {
             return Ok(Vec::new());
         }
+        let expected_u64 = tok_end.checked_sub(tok_start).ok_or_else(|| {
+            ShardError::Corrupt(format!("non-monotonic doc_offsets for doc {doc_id}"))
+        })?;
+        let expected_len = usize::try_from(expected_u64).map_err(|_| {
+            ShardError::Corrupt(format!("doc {doc_id} length {expected_u64} overflows usize"))
+        })?;
 
         let bt = self.header.block_tokens as u64;
-        let first_blk = (tok_start / bt) as usize;
-        let last_blk = ((tok_end - 1) / bt) as usize;
+        let first_blk = usize::try_from(tok_start / bt)
+            .map_err(|_| ShardError::Corrupt("first_blk overflow".into()))?;
+        let last_blk = usize::try_from((tok_end - 1) / bt)
+            .map_err(|_| ShardError::Corrupt("last_blk overflow".into()))?;
+        if last_blk >= self.blocks.len() || first_blk > last_blk {
+            return Err(ShardError::BlockOutOfBounds {
+                block_idx: last_blk,
+                block_count: self.blocks.len(),
+            });
+        }
 
         let mut reqs: Vec<(u64, Vec<u8>)> = (first_blk..=last_blk)
-            .map(|b| (self.blocks[b].offset, vec![0u8; self.blocks[b].compressed_len as usize]))
+            .map(|b| {
+                (
+                    self.blocks[b].offset,
+                    vec![0u8; self.blocks[b].compressed_len as usize],
+                )
+            })
             .collect();
         self.io.read_batch_at(&mut reqs)?;
 
-        let mut out = Vec::with_capacity((tok_end - tok_start) as usize);
+        let mut out = Vec::with_capacity(expected_len);
         for (rel, (_, payload)) in reqs.iter().enumerate() {
             let b_idx = first_blk + rel;
             let blk_toks = self.decode_block_payload(b_idx, payload)?;
-            let blk_global_start = b_idx as u64 * bt;
-            let slice_start = tok_start.saturating_sub(blk_global_start) as usize;
-            let slice_end = (tok_end - blk_global_start).min(blk_toks.len() as u64) as usize;
+            let blk_global_start = (b_idx as u64)
+                .checked_mul(bt)
+                .ok_or_else(|| ShardError::Corrupt("block token offset overflow".into()))?;
+            let slice_start = usize::try_from(tok_start.saturating_sub(blk_global_start))
+                .map_err(|_| ShardError::Corrupt("slice_start overflow".into()))?;
+            let slice_end = usize::try_from(
+                tok_end
+                    .checked_sub(blk_global_start)
+                    .ok_or_else(|| ShardError::Corrupt("tok_end precedes block start".into()))?
+                    .min(blk_toks.len() as u64),
+            )
+            .map_err(|_| ShardError::Corrupt("slice_end overflow".into()))?;
+            if slice_start > slice_end || slice_end > blk_toks.len() {
+                return Err(ShardError::Corrupt(format!(
+                    "invalid token slice {slice_start}..{slice_end} in block {b_idx} (len={})",
+                    blk_toks.len()
+                )));
+            }
             out.extend_from_slice(&blk_toks[slice_start..slice_end]);
+        }
+        if out.len() != expected_len {
+            return Err(ShardError::Corrupt(format!(
+                "doc {doc_id} assembled {} tokens, expected {expected_len}",
+                out.len()
+            )));
         }
         Ok(out)
     }
@@ -528,8 +770,9 @@ impl ShardReader {
             block_merkle.update(&payload);
         }
 
-        let dc = self.header.doc_count as usize;
-        let idx_len = (dc + 1) * 8 + dc * 2 + dc * 4 + dc * 8;
+        let idx_len_u64 =
+            checked_index_len_u64(self.header.doc_count).ok_or(ShardError::InvalidFooter)?;
+        let idx_len = usize::try_from(idx_len_u64).map_err(|_| ShardError::InvalidFooter)?;
         let mut idx_buf = vec![0u8; idx_len];
         self.io.read_exact_at(self.header.index_offset, &mut idx_buf)?;
 

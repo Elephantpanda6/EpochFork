@@ -31,10 +31,38 @@ pub enum PackError {
     Kernel(#[from] KernelError),
     #[error("CUDA error: {0}")]
     Cuda(#[from] CudaError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("invalid loader configuration: {0}")]
     InvalidConfig(String),
     #[error("background prefetch worker disconnected")]
     WorkerStopped,
+}
+
+struct StreamSyncGuard<'a> {
+    stream: &'a epochfork_cuda::CudaStream,
+    armed: bool,
+}
+
+impl<'a> StreamSyncGuard<'a> {
+    fn new(stream: &'a epochfork_cuda::CudaStream) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stream.synchronize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +219,12 @@ impl DeterministicSeqStream {
             (0, 0, 0, cfg.seed)
         };
 
+        if window_start_doc > active_n || (window_start_doc == active_n && next_bin_idx > 0) {
+            return Err(PackError::InvalidConfig(format!(
+                "resume cursor out of bounds (doc_cursor={window_start_doc}, bin_offset={next_bin_idx}, active_docs={active_n})"
+            )));
+        }
+
         let perm = FeistelPermutation::new(active_n, &view.view_hash(), epoch, seed);
         let mut s = Self {
             view,
@@ -206,11 +240,11 @@ impl DeterministicSeqStream {
             current_bins: Vec::new(),
         };
 
-        if next_bin_idx > 0 && window_start_doc < active_n {
+        if epoch < cfg.max_epochs && next_bin_idx > 0 {
             s.load_window(window_start_doc)?;
-            if next_bin_idx > s.current_bins.len() {
+            if s.current_bins.is_empty() || next_bin_idx >= s.current_bins.len() {
                 return Err(PackError::InvalidConfig(format!(
-                    "resume bin offset {next_bin_idx} exceeds window bin count {}",
+                    "resume bin offset {next_bin_idx} out of range for window bin count {}",
                     s.current_bins.len()
                 )));
             }
@@ -220,7 +254,9 @@ impl DeterministicSeqStream {
 
     fn load_window(&mut self, win_start: u64) -> Result<(), PackError> {
         let active_n = self.view.active_doc_count();
-        let win_end = (win_start + self.pack_window_docs as u64).min(active_n);
+        let win_end = win_start
+            .saturating_add(self.pack_window_docs as u64)
+            .min(active_n);
         let mut slices: Vec<(u64, Vec<u32>)> = Vec::new();
 
         for logical_pos in win_start..win_end {
@@ -306,6 +342,9 @@ impl DeterministicSeqStream {
     }
 
     fn next_sequence(&mut self) -> Result<Option<PackedSequence>, PackError> {
+        if self.epoch >= self.max_epochs {
+            return Ok(None);
+        }
         let active_n = self.view.active_doc_count();
         if active_n == 0 {
             return Ok(None);
@@ -324,7 +363,10 @@ impl DeterministicSeqStream {
             }
 
             if self.window_start_doc >= active_n {
-                self.epoch += 1;
+                let Some(next_epoch) = self.epoch.checked_add(1) else {
+                    return Ok(None);
+                };
+                self.epoch = next_epoch;
                 if self.epoch >= self.max_epochs {
                     return Ok(None);
                 }
@@ -340,19 +382,24 @@ impl DeterministicSeqStream {
 
             self.load_window(self.window_start_doc)?;
             if self.current_bins.is_empty() {
-                self.window_start_doc =
-                    (self.window_start_doc + self.pack_window_docs as u64).min(active_n);
+                self.window_start_doc = self
+                    .window_start_doc
+                    .saturating_add(self.pack_window_docs as u64)
+                    .min(active_n);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_cpu_batch(
     seqs: &[PackedSequence],
     seq_len: usize,
     batch_index: u64,
     view_hash: [u8; 32],
     seed: u64,
+    step_real_tokens: u64,
+    step_last_cursor: (u32, u64, u32),
     global_tokens_seen: &mut u64,
     global_batches_seen: &mut u64,
 ) -> CpuPackedBatch {
@@ -381,7 +428,8 @@ fn assemble_cpu_batch(
             doc_token_counts.push(slen);
         }
         if s.pad_tokens > 0 {
-            // Keep cu_seqlens aligned across packed rows
+            // Keep cu_seqlens aligned across packed rows and bound max_seqlen across every span
+            max_seqlen = max_seqlen.max(s.pad_tokens as u32);
             cum_offset += s.pad_tokens as i32;
             cu_seqlens.push(cum_offset);
         }
@@ -389,8 +437,8 @@ fn assemble_cpu_batch(
         pad_tokens += s.pad_tokens;
     }
 
-    *global_tokens_seen += real_tokens;
-    *global_batches_seen += 1;
+    *global_tokens_seen = global_tokens_seen.saturating_add(step_real_tokens);
+    *global_batches_seen = global_batches_seen.saturating_add(1);
 
     let mut hasher = Hasher::new();
     for &t in &input_ids {
@@ -398,12 +446,12 @@ fn assemble_cpu_batch(
     }
     let batch_blake3 = *hasher.finalize().as_bytes();
 
-    let last = seqs.last().unwrap();
+    let (cursor_epoch, cursor_doc, cursor_bin) = step_last_cursor;
     let cursor_after = StreamCursor {
         view_hash,
-        epoch: last.epoch,
-        doc_cursor: last.next_window_doc,
-        intra_doc_offset: last.next_bin_in_window,
+        epoch: cursor_epoch,
+        doc_cursor: cursor_doc,
+        intra_doc_offset: cursor_bin,
         seed,
         mix_version: 0,
         global_tokens_seen: *global_tokens_seen,
@@ -472,12 +520,21 @@ fn upload_to_cuda(
     let d_pos = Arc::new(ctx.alloc_device(elem_bytes)?);
     let d_cu = Arc::new(ctx.alloc_device(cu_bytes)?);
 
-    stream.copy_htod_async(&d_in, &p_in, elem_bytes)?;
-    stream.copy_htod_async(&d_lb, &p_lb, elem_bytes)?;
-    stream.copy_htod_async(&d_pos, &p_pos, elem_bytes)?;
-    stream.copy_htod_async(&d_cu, &p_cu, cu_bytes)?;
+    // SAFETY: `p_*` and `d_*` are declared before `sync_guard`, so if any subsequent async copy,
+    // `record_event`, or `ev.synchronize` returns `Err`, `sync_guard` runs `stream.synchronize()`
+    // BEFORE any pinned or device buffer is dropped.
+    unsafe {
+        stream.copy_htod_async(&d_in, &p_in, elem_bytes)?;
+    }
+    let mut sync_guard = StreamSyncGuard::new(stream);
+    unsafe {
+        stream.copy_htod_async(&d_lb, &p_lb, elem_bytes)?;
+        stream.copy_htod_async(&d_pos, &p_pos, elem_bytes)?;
+        stream.copy_htod_async(&d_cu, &p_cu, cu_bytes)?;
+    }
     let ev = stream.record_event()?;
     ev.synchronize()?;
+    sync_guard.disarm();
 
     Ok(CudaPackedBatch {
         batch_size: cpu.batch_size,
@@ -497,6 +554,7 @@ fn upload_to_cuda(
 pub struct ElasticDataLoader {
     rx: Receiver<Result<PackedBatch, PackError>>,
     stop: Arc<AtomicBool>,
+    clean_eof: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     last_cursor: StreamCursor,
 }
@@ -511,6 +569,28 @@ impl ElasticDataLoader {
             return Err(PackError::InvalidConfig(
                 "seq_len, batch_size, world_size must be > 0 and rank < world_size".into(),
             ));
+        }
+        if cfg.seq_len > i32::MAX as usize {
+            return Err(PackError::InvalidConfig(format!(
+                "seq_len ({}) exceeds i32::MAX",
+                cfg.seq_len
+            )));
+        }
+        let total_elems = cfg.batch_size.checked_mul(cfg.seq_len).ok_or_else(|| {
+            PackError::InvalidConfig(format!(
+                "batch_size ({}) * seq_len ({}) overflows usize",
+                cfg.batch_size, cfg.seq_len
+            ))
+        })?;
+        if total_elems > i32::MAX as usize {
+            return Err(PackError::InvalidConfig(format!(
+                "batch_size * seq_len ({total_elems}) exceeds i32::MAX"
+            )));
+        }
+        if total_elems.checked_mul(std::mem::size_of::<i64>()).is_none() {
+            return Err(PackError::InvalidConfig(format!(
+                "batch_size * seq_len * sizeof(i64) overflows usize (total_elems={total_elems})"
+            )));
         }
 
         let initial_cursor = resume
@@ -528,6 +608,8 @@ impl ElasticDataLoader {
         let (tx, rx) = bounded::<Result<PackedBatch, PackError>>(cap);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let clean_eof = Arc::new(AtomicBool::new(false));
+        let clean_eof_bg = Arc::clone(&clean_eof);
 
         let view_hash = view.view_hash();
         let seed = initial_cursor.seed;
@@ -550,17 +632,51 @@ impl ElasticDataLoader {
 
                 let mut global_seq_idx = 0u64;
                 let mut rank_seqs: Vec<PackedSequence> = Vec::with_capacity(cfg.batch_size);
+                let mut step_real_tokens = 0u64;
+                let mut step_last_cursor: Option<(u32, u64, u32)> = None;
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     match seq_stream.next_sequence() {
                         Ok(Some(seq)) => {
                             let assigned_rank = (global_seq_idx as usize) % cfg.world_size;
                             global_seq_idx += 1;
+                            step_real_tokens = step_real_tokens.saturating_add(seq.real_tokens);
+                            step_last_cursor =
+                                Some((seq.epoch, seq.next_window_doc, seq.next_bin_in_window));
                             if assigned_rank != cfg.rank {
                                 continue;
                             }
                             rank_seqs.push(seq);
                             if rank_seqs.len() == cfg.batch_size {
+                                let mut eof_reached = false;
+                                let tail_ranks = cfg.world_size - 1 - cfg.rank;
+                                for _ in 0..tail_ranks {
+                                    if stop_bg.load(Ordering::Relaxed) {
+                                        clean_eof_bg.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                    match seq_stream.next_sequence() {
+                                        Ok(Some(tail_seq)) => {
+                                            global_seq_idx += 1;
+                                            step_real_tokens = step_real_tokens
+                                                .saturating_add(tail_seq.real_tokens);
+                                            step_last_cursor = Some((
+                                                tail_seq.epoch,
+                                                tail_seq.next_window_doc,
+                                                tail_seq.next_bin_in_window,
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            eof_reached = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(Err(e));
+                                            return;
+                                        }
+                                    }
+                                }
+
                                 let b_idx = global_batches_seen;
                                 let cpu_batch = assemble_cpu_batch(
                                     &rank_seqs,
@@ -568,10 +684,14 @@ impl ElasticDataLoader {
                                     b_idx,
                                     view_hash,
                                     seed,
+                                    step_real_tokens,
+                                    step_last_cursor.unwrap(),
                                     &mut global_tokens_seen,
                                     &mut global_batches_seen,
                                 );
                                 rank_seqs.clear();
+                                step_real_tokens = 0;
+                                step_last_cursor = None;
 
                                 let out = match (&cuda_ctx, &cuda_stream) {
                                     (Some(ctx), Some(st)) => {
@@ -579,7 +699,15 @@ impl ElasticDataLoader {
                                     }
                                     _ => Ok(PackedBatch::Cpu(cpu_batch)),
                                 };
+                                let is_err = out.is_err();
                                 if tx.send(out).is_err() {
+                                    return;
+                                }
+                                if is_err {
+                                    return;
+                                }
+                                if eof_reached {
+                                    clean_eof_bg.store(true, Ordering::Release);
                                     return;
                                 }
                             }
@@ -594,6 +722,8 @@ impl ElasticDataLoader {
                                     b_idx,
                                     view_hash,
                                     seed,
+                                    step_real_tokens,
+                                    step_last_cursor.unwrap(),
                                     &mut global_tokens_seen,
                                     &mut global_batches_seen,
                                 );
@@ -604,22 +734,28 @@ impl ElasticDataLoader {
                                     }
                                     _ => Ok(PackedBatch::Cpu(cpu_batch)),
                                 };
+                                let is_err = out.is_err();
                                 let _ = tx.send(out);
+                                if is_err {
+                                    return;
+                                }
                             }
-                            break;
+                            clean_eof_bg.store(true, Ordering::Release);
+                            return;
                         }
                         Err(e) => {
                             let _ = tx.send(Err(e));
-                            break;
+                            return;
                         }
                     }
                 }
-            })
-            .expect("failed to spawn epochfork prefetch thread");
+                clean_eof_bg.store(true, Ordering::Release);
+            })?;
 
         Ok(Self {
             rx,
             stop,
+            clean_eof,
             worker: Some(worker),
             last_cursor: initial_cursor,
         })
@@ -632,7 +768,13 @@ impl ElasticDataLoader {
                 Ok(Some(batch))
             }
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(None),
+            Err(_) => {
+                if self.clean_eof.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(PackError::WorkerStopped)
+                }
+            }
         }
     }
 
@@ -643,7 +785,7 @@ impl ElasticDataLoader {
 
 impl Drop for ElasticDataLoader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         // Drain channel so blocked background sender wakes up cleanly
         while self.rx.try_recv().is_ok() {}
         if let Some(h) = self.worker.take() {
@@ -806,5 +948,248 @@ mod tests {
         }
         assert!(count > 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack02_04_06_cursor_bounds_max_epochs_zero_and_i32_overflow_guards() {
+        let (dir, view) = make_test_view("pack_guards", 24);
+        let vh = view.view_hash();
+        let active_n = view.active_doc_count();
+
+        // PACK-06: seq_len > i32::MAX and batch_size * seq_len > i32::MAX rejected
+        let mut cfg_big_seq = LoaderConfig::default();
+        cfg_big_seq.seq_len = (i32::MAX as usize) + 1;
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), cfg_big_seq, None),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        let mut cfg_big_prod = LoaderConfig::default();
+        cfg_big_prod.seq_len = 1_000_000;
+        cfg_big_prod.batch_size = 3_000; // 3e9 > i32::MAX
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), cfg_big_prod, None),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        let mut cfg_ovf = LoaderConfig::default();
+        cfg_ovf.seq_len = 1024;
+        cfg_ovf.batch_size = usize::MAX;
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), cfg_ovf, None),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        // PACK-02: doc_cursor > active_n and (doc_cursor == active_n && intra_doc_offset > 0) rejected
+        let base_cfg = LoaderConfig {
+            seq_len: 512,
+            batch_size: 2,
+            pack_window_docs: 8,
+            max_epochs: 1,
+            ..Default::default()
+        };
+        let mut cur_oob = StreamCursor::initial(vh, 42);
+        cur_oob.doc_cursor = active_n + 1;
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), base_cfg.clone(), Some(cur_oob)),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        let mut cur_end_bin = StreamCursor::initial(vh, 42);
+        cur_end_bin.doc_cursor = active_n;
+        cur_end_bin.intra_doc_offset = 1;
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), base_cfg.clone(), Some(cur_end_bin)),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        // PACK-02: exact off-by-one `next_bin_idx == current_bins.len()` MUST be rejected!
+        let mut probe_stream =
+            DeterministicSeqStream::new(Arc::clone(&view), &base_cfg, None).unwrap();
+        probe_stream.load_window(0).unwrap();
+        let n_bins = probe_stream.current_bins.len();
+        assert!(n_bins > 0);
+        let mut cur_eq_len = StreamCursor::initial(vh, 42);
+        cur_eq_len.doc_cursor = 0;
+        cur_eq_len.intra_doc_offset = n_bins as u32;
+        assert!(matches!(
+            ElasticDataLoader::start(Arc::clone(&view), base_cfg.clone(), Some(cur_eq_len)),
+            Err(PackError::InvalidConfig(_))
+        ));
+
+        // PACK-04: max_epochs = 0 and epoch >= max_epochs yield 0 batches immediately
+        let mut cfg_zero_ep = base_cfg.clone();
+        cfg_zero_ep.max_epochs = 0;
+        let mut loader0 = ElasticDataLoader::start(Arc::clone(&view), cfg_zero_ep, None).unwrap();
+        assert!(loader0.next_batch().unwrap().is_none());
+
+        let mut cur_done_ep = StreamCursor::initial(vh, 42);
+        cur_done_ep.epoch = 1;
+        let mut loader_done =
+            ElasticDataLoader::start(Arc::clone(&view), base_cfg.clone(), Some(cur_done_ep))
+                .unwrap();
+        assert!(loader_done.next_batch().unwrap().is_none());
+
+        // PACK-04: u32::MAX epoch finishes cleanly without overflow panic
+        let mut cur_u32_max = StreamCursor::initial(vh, 42);
+        cur_u32_max.epoch = u32::MAX;
+        cur_u32_max.doc_cursor = active_n;
+        let mut cfg_u32_max = base_cfg.clone();
+        cfg_u32_max.max_epochs = u32::MAX;
+        let mut loader_max =
+            ElasticDataLoader::start(Arc::clone(&view), cfg_u32_max, Some(cur_u32_max)).unwrap();
+        assert!(loader_max.next_batch().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack03_multi_rank_synchronized_global_cursor_and_zero_dup_resume() {
+        let (dir, view) = make_test_view("pack03_sync", 120);
+        let base_cfg = LoaderConfig {
+            seq_len: 512,
+            batch_size: 2,
+            pack_window_docs: 32,
+            world_size: 3,
+            seed: 99,
+            max_epochs: 1,
+            device: DeviceMode::Cpu,
+            ..Default::default()
+        };
+
+        // Run all 3 ranks in lockstep and verify EVERY step emits identical global cursor & global_tokens_seen
+        let mut loaders: Vec<_> = (0..3)
+            .map(|r| {
+                let mut c = base_cfg.clone();
+                c.rank = r;
+                ElasticDataLoader::start(Arc::clone(&view), c, None).unwrap()
+            })
+            .collect();
+
+        let mut seen_before_ckpt = HashSet::new();
+        let mut rank0_cursor_at_step3 = None;
+        let mut step = 0usize;
+        loop {
+            let mut step_batches = Vec::new();
+            for loader in &mut loaders {
+                if let Some(PackedBatch::Cpu(b)) = loader.next_batch().unwrap() {
+                    step_batches.push(b);
+                }
+            }
+            if step_batches.is_empty() {
+                break;
+            }
+            let c0 = &step_batches[0].lineage.cursor_after;
+            for b in &step_batches[1..] {
+                assert_eq!(
+                    &b.lineage.cursor_after, c0,
+                    "step {step}: all ranks must emit identical synchronized global StreamCursor"
+                );
+            }
+            if step < 3 {
+                for b in &step_batches {
+                    for &gid in &b.lineage.doc_ids {
+                        assert!(seen_before_ckpt.insert(gid));
+                    }
+                }
+                if step == 2 {
+                    rank0_cursor_at_step3 = Some(c0.clone());
+                }
+            }
+            step += 1;
+        }
+
+        // Resume from RANK 0's cursor at step 2 with world_size=1, batch_size=5 -> ZERO duplicates, ZERO skips!
+        let resume_cur = rank0_cursor_at_step3.expect("expected >= 3 steps");
+        let cfg_resume = LoaderConfig {
+            seq_len: 512,
+            batch_size: 5,
+            pack_window_docs: 32,
+            world_size: 1,
+            rank: 0,
+            seed: 99,
+            max_epochs: 1,
+            device: DeviceMode::Cpu,
+            ..Default::default()
+        };
+        let mut resumed =
+            ElasticDataLoader::start(Arc::clone(&view), cfg_resume, Some(resume_cur)).unwrap();
+        let mut seen_total = seen_before_ckpt.clone();
+        while let Some(PackedBatch::Cpu(b)) = resumed.next_batch().unwrap() {
+            for &gid in &b.lineage.doc_ids {
+                assert!(
+                    seen_total.insert(gid),
+                    "duplicate doc_id {gid} after resuming from rank 0 cursor!"
+                );
+            }
+        }
+        assert_eq!(seen_total.len(), 120, "must cover every single doc with zero skips");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack05_max_seqlen_bounds_tail_pad_span_in_cu_seqlens() {
+        let dir = std::env::temp_dir().join(format!("epochfork_pack05_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DatasetStore::open_or_create(&dir).unwrap();
+        // Tiny 20-token doc inside seq_len=256 -> tail pad span = 236 > real doc len (20)!
+        let docs = vec![(
+            (1..=20u32).collect::<Vec<u32>>(),
+            DocMeta {
+                domain_id: 0,
+                quality_score: 1.0,
+                source_hash: 1,
+            },
+        )];
+        store
+            .ingest_tokens(
+                "tiny",
+                &docs,
+                &IngestOptions {
+                    dedup_minhash: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let view = Arc::new(store.open_view("tiny").unwrap());
+        let cfg = LoaderConfig {
+            seq_len: 256,
+            batch_size: 1,
+            pack_window_docs: 8,
+            ..Default::default()
+        };
+        let mut loader = ElasticDataLoader::start(view, cfg, None).unwrap();
+        let Some(PackedBatch::Cpu(b)) = loader.next_batch().unwrap() else {
+            panic!("expected 1 batch");
+        };
+        for win in b.cu_seqlens.windows(2) {
+            let span = (win[1] - win[0]) as u32;
+            assert!(
+                span <= b.max_seqlen,
+                "cu_seqlens span {span} exceeds max_seqlen {}",
+                b.max_seqlen
+            );
+        }
+        assert_eq!(b.max_seqlen, 236);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack07_abnormal_worker_disconnect_returns_worker_stopped_not_eof() {
+        let (tx, rx) = bounded::<Result<PackedBatch, PackError>>(1);
+        drop(tx); // Simulate worker crash/panic before setting clean_eof
+        let mut loader = ElasticDataLoader {
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            clean_eof: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            last_cursor: StreamCursor::initial([0u8; 32], 0),
+        };
+        let err = match loader.next_batch() {
+            Err(e) => e,
+            Ok(_) => panic!("expected WorkerStopped on abnormal disconnect"),
+        };
+        assert!(matches!(err, PackError::WorkerStopped), "got {err:?}");
     }
 }

@@ -1,4 +1,4 @@
-// EpochFork Phase 6 — Multi-SM CUDA Kernels (sm_75, sm_80, sm_89, sm_90, sm_120 + PTX)
+// EpochFork Phase 6 — Multi-SM CUDA Kernels (sm_75, sm_80, sm_89, sm_90, sm_100, sm_120 + PTX)
 //
 // Compiled via `nvcc --fatbin` on Colab Pro+ and loaded dynamically through
 // `cuModuleLoadDataEx` + `cuLaunchKernel` (zero local CUDA SDK required on Windows).
@@ -13,9 +13,11 @@ __global__ void epfk_unpack_u16_to_i64(
     int64_t* __restrict__ dst,
     uint64_t n
 ) {
-    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    if (idx < n) {
-        dst[idx] = (int64_t)src[idx];
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    for (uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+         i < n;
+         i += stride) {
+        dst[i] = (int64_t)src[i];
     }
 }
 
@@ -29,30 +31,37 @@ __global__ void epfk_build_varlen_positions(
     int32_t* __restrict__ out_doc_slots,
     uint32_t total_tokens
 ) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_tokens) {
-        return;
-    }
-    // Binary search for largest d in [0, n_docs) such that cu_seqlens[d] <= idx
-    uint32_t lo = 0;
-    uint32_t hi = n_docs;
-    while (lo + 1 < hi) {
-        uint32_t mid = lo + ((hi - lo) >> 1);
-        if (cu_seqlens[mid] <= (int32_t)idx) {
-            lo = mid;
-        } else {
-            hi = mid;
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    for (uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+         idx < (uint64_t)total_tokens;
+         idx += stride) {
+        if (n_docs == 0) {
+            out_pos_ids[idx] = 0;
+            out_doc_slots[idx] = -1;
+            continue;
         }
-    }
-    int32_t start = cu_seqlens[lo];
-    int32_t end = cu_seqlens[lo + 1];
-    if ((int32_t)idx < end) {
-        out_pos_ids[idx] = (int64_t)((int32_t)idx - start);
-        out_doc_slots[idx] = (int32_t)lo;
-    } else {
-        // Trailing pad region past last document
-        out_pos_ids[idx] = 0;
-        out_doc_slots[idx] = -1;
+        int64_t idx64 = (int64_t)idx;
+        // Binary search for largest d in [0, n_docs) such that cu_seqlens[d] <= idx64
+        uint32_t lo = 0;
+        uint32_t hi = n_docs;
+        while (lo + 1 < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            if ((int64_t)cu_seqlens[mid] <= idx64) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        int64_t start = (int64_t)cu_seqlens[lo];
+        int64_t end = (int64_t)cu_seqlens[lo + 1];
+        if (idx64 >= start && idx64 < end) {
+            out_pos_ids[idx] = idx64 - start;
+            out_doc_slots[idx] = (int32_t)lo;
+        } else {
+            // Leading/trailing pad region or empty/invalid doc range
+            out_pos_ids[idx] = 0;
+            out_doc_slots[idx] = -1;
+        }
     }
 }
 
@@ -101,18 +110,19 @@ __global__ void epfk_delta_encode_bf16_gpu(
     uint8_t* __restrict__ out_lo,
     uint64_t n
 ) {
-    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    if (idx >= n) {
-        return;
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    for (uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+         i < n;
+         i += stride) {
+        uint16_t c = cur[i];
+        uint16_t b = base[i];
+        uint16_t oc = c ^ ((c & 0x8000u) ? 0xFFFFu : 0x8000u);
+        uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
+        int16_t diff = (int16_t)(oc - ob);
+        uint16_t zz = (uint16_t)(((uint16_t)diff << 1) ^ (uint16_t)(diff >> 15));
+        out_hi[i] = (uint8_t)(zz >> 8);
+        out_lo[i] = (uint8_t)(zz & 0xFFu);
     }
-    uint16_t c = cur[idx];
-    uint16_t b = base[idx];
-    uint16_t oc = c ^ ((c & 0x8000u) ? 0xFFFFu : 0x8000u);
-    uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
-    int16_t diff = (int16_t)(oc - ob);
-    uint16_t zz = (uint16_t)(((uint16_t)diff << 1) ^ (uint16_t)(diff >> 15));
-    out_hi[idx] = (uint8_t)(zz >> 8);
-    out_lo[idx] = (uint8_t)(zz & 0xFFu);
 }
 
 /// Inverse GPU-side Ordered-Float BF16 delta decode (bit-exact round-trip with CPU Zig & GPU encode).
@@ -123,16 +133,17 @@ __global__ void epfk_delta_decode_bf16_gpu(
     uint16_t* __restrict__ out_cur,
     uint64_t n
 ) {
-    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    if (idx >= n) {
-        return;
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    for (uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+         i < n;
+         i += stride) {
+        uint16_t zz = ((uint16_t)in_hi[i] << 8) | (uint16_t)in_lo[i];
+        int16_t diff = (int16_t)((zz >> 1) ^ (uint16_t)(-(int16_t)(zz & 1u)));
+        uint16_t b = base[i];
+        uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
+        uint16_t oc = (uint16_t)(ob + (uint16_t)diff);
+        out_cur[i] = oc ^ ((oc & 0x8000u) ? 0x8000u : 0xFFFFu);
     }
-    uint16_t zz = ((uint16_t)in_hi[idx] << 8) | (uint16_t)in_lo[idx];
-    int16_t diff = (int16_t)((zz >> 1) ^ (uint16_t)(-(int16_t)(zz & 1u)));
-    uint16_t b = base[idx];
-    uint16_t ob = b ^ ((b & 0x8000u) ? 0xFFFFu : 0x8000u);
-    uint16_t oc = (uint16_t)(ob + (uint16_t)diff);
-    out_cur[idx] = oc ^ ((oc & 0x8000u) ? 0x8000u : 0xFFFFu);
 }
 
 } // extern "C"

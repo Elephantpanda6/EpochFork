@@ -4,7 +4,7 @@
 use epochfork_cuda::DeviceBuffer;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_void, CStr};
 use std::sync::Arc;
 
 pub const K_DL_CPU: i32 = 1;
@@ -45,16 +45,70 @@ pub struct DLManagedTensor {
     pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
 }
 
+pub struct OwnedCpuBuffer<T> {
+    raw: *mut [T],
+}
+
+// SAFETY: `OwnedCpuBuffer<T>` exclusively owns its heap slice allocation (freed only on final `Arc` drop).
+// Cross-thread synchronization of reads/writes through DLPack pointers is coordinated by the DLPack consumer.
+unsafe impl<T: Send> Send for OwnedCpuBuffer<T> {}
+unsafe impl<T: Sync> Sync for OwnedCpuBuffer<T> {}
+
+impl<T> OwnedCpuBuffer<T> {
+    pub fn from_vec(data: Vec<T>) -> Self {
+        let raw = Box::into_raw(data.into_boxed_slice());
+        Self { raw }
+    }
+
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.raw as *mut T as *mut c_void
+    }
+}
+
+impl<T> Drop for OwnedCpuBuffer<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated via `Box::into_raw` and is uniquely owned by this buffer.
+        unsafe {
+            drop(Box::from_raw(self.raw));
+        }
+    }
+}
+
 pub enum BackingBuffer {
-    CpuI64(Arc<Vec<i64>>),
-    CpuI32(Arc<Vec<i32>>),
+    CpuI64(Arc<OwnedCpuBuffer<i64>>),
+    CpuI32(Arc<OwnedCpuBuffer<i32>>),
     Cuda(Arc<DeviceBuffer>),
+}
+
+impl BackingBuffer {
+    fn as_mut_data_ptr(&self) -> *mut c_void {
+        match self {
+            BackingBuffer::CpuI64(buf) => buf.as_mut_ptr(),
+            BackingBuffer::CpuI32(buf) => buf.as_mut_ptr(),
+            BackingBuffer::Cuda(buf) => buf.device_ptr() as *mut c_void,
+        }
+    }
 }
 
 struct ManagedContext {
     _backing: BackingBuffer,
-    _shape: Box<[i64]>,
-    _strides: Box<[i64]>,
+    shape: *mut [i64],
+    strides: *mut [i64],
+}
+
+impl Drop for ManagedContext {
+    fn drop(&mut self) {
+        // SAFETY: `shape` and `strides` were allocated via `Box::into_raw` in `__dlpack__`
+        // and are exclusively owned by `ManagedContext` until `dlpack_deleter` frees it.
+        unsafe {
+            if !self.shape.is_null() {
+                drop(Box::from_raw(self.shape));
+            }
+            if !self.strides.is_null() {
+                drop(Box::from_raw(self.strides));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn dlpack_deleter(managed: *mut DLManagedTensor) {
@@ -73,7 +127,7 @@ unsafe extern "C" fn capsule_destructor(capsule: *mut ffi::PyObject) {
     if !name_ptr.is_null() {
         let name = CStr::from_ptr(name_ptr);
         if name.to_bytes() == b"dltensor" {
-            let ptr = ffi::PyCapsule_GetPointer(capsule, b"dltensor\0".as_ptr() as *const c_char);
+            let ptr = ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr());
             if !ptr.is_null() {
                 let managed = ptr as *mut DLManagedTensor;
                 if let Some(del) = (*managed).deleter {
@@ -97,8 +151,8 @@ pub struct PyDlpackBuffer {
 impl PyDlpackBuffer {
     pub fn from_cpu_i64(data: Vec<i64>, shape: Vec<i64>) -> Self {
         let strides = contiguous_strides(&shape);
-        let arc = Arc::new(data);
-        let data_ptr = arc.as_ptr() as usize;
+        let arc = Arc::new(OwnedCpuBuffer::from_vec(data));
+        let data_ptr = arc.as_mut_ptr() as usize;
         Self {
             backing: BackingBuffer::CpuI64(arc),
             device: DLDevice {
@@ -118,8 +172,8 @@ impl PyDlpackBuffer {
 
     pub fn from_cpu_i32(data: Vec<i32>, shape: Vec<i64>) -> Self {
         let strides = contiguous_strides(&shape);
-        let arc = Arc::new(data);
-        let data_ptr = arc.as_ptr() as usize;
+        let arc = Arc::new(OwnedCpuBuffer::from_vec(data));
+        let data_ptr = arc.as_mut_ptr() as usize;
         Self {
             backing: BackingBuffer::CpuI32(arc),
             device: DLDevice {
@@ -197,22 +251,23 @@ impl PyDlpackBuffer {
             BackingBuffer::CpuI32(a) => BackingBuffer::CpuI32(Arc::clone(a)),
             BackingBuffer::Cuda(a) => BackingBuffer::Cuda(Arc::clone(a)),
         };
+        let data_ptr = backing_clone.as_mut_data_ptr();
 
-        let mut shape_box = self.shape.clone().into_boxed_slice();
-        let mut strides_box = self.strides.clone().into_boxed_slice();
-        let shape_ptr = shape_box.as_mut_ptr();
-        let strides_ptr = strides_box.as_mut_ptr();
+        let shape_raw: *mut [i64] = Box::into_raw(self.shape.clone().into_boxed_slice());
+        let strides_raw: *mut [i64] = Box::into_raw(self.strides.clone().into_boxed_slice());
+        let shape_ptr = shape_raw as *mut i64;
+        let strides_ptr = strides_raw as *mut i64;
 
         let ctx = Box::new(ManagedContext {
             _backing: backing_clone,
-            _shape: shape_box,
-            _strides: strides_box,
+            shape: shape_raw,
+            strides: strides_raw,
         });
         let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
 
         let managed = Box::new(DLManagedTensor {
             dl_tensor: DLTensor {
-                data: self.data_ptr as *mut c_void,
+                data: data_ptr,
                 device: self.device,
                 ndim: self.shape.len() as i32,
                 dtype: self.dtype,
@@ -229,7 +284,7 @@ impl PyDlpackBuffer {
         let cap_ptr = unsafe {
             ffi::PyCapsule_New(
                 managed_ptr,
-                b"dltensor\0".as_ptr() as *const c_char,
+                c"dltensor".as_ptr(),
                 Some(capsule_destructor),
             )
         };

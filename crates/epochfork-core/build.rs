@@ -2,36 +2,50 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn locate_zig() -> PathBuf {
-    if let Ok(path) = env::var("ZIG") {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return p;
+fn locate_zig_in(
+    zig_env: Option<String>,
+    path_env: Option<std::ffi::OsString>,
+    local_app: Option<String>,
+    is_windows: bool,
+) -> PathBuf {
+    if let Some(path) = zig_env {
+        if !path.trim().is_empty() {
+            let p = PathBuf::from(&path);
+            if p.is_file() {
+                return p;
+            }
+            panic!(
+                "ZIG environment variable is set to '{}' which does not point to an existing executable file",
+                path
+            );
         }
     }
-    if let Ok(paths) = env::var("PATH") {
+    let names: &[&str] = if is_windows { &["zig.exe"] } else { &["zig"] };
+    if let Some(paths) = path_env {
         for dir in env::split_paths(&paths) {
-            for name in ["zig.exe", "zig"] {
+            for name in names {
                 let candidate = dir.join(name);
-                if candidate.exists() {
+                if candidate.is_file() {
                     return candidate;
                 }
             }
         }
     }
-    if let Ok(local_app) = env::var("LOCALAPPDATA") {
-        let pkgs = Path::new(&local_app)
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Packages");
-        if let Ok(entries) = std::fs::read_dir(pkgs) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("zig.zig") {
-                    if let Ok(sub) = std::fs::read_dir(entry.path()) {
-                        for child in sub.flatten() {
-                            let exe = child.path().join("zig.exe");
-                            if exe.exists() {
-                                return exe;
+    if is_windows {
+        if let Some(local_app) = local_app {
+            let pkgs = Path::new(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if let Ok(entries) = std::fs::read_dir(pkgs) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with("zig.zig") {
+                        if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                            for child in sub.flatten() {
+                                let exe = child.path().join("zig.exe");
+                                if exe.is_file() {
+                                    return exe;
+                                }
                             }
                         }
                     }
@@ -40,6 +54,15 @@ fn locate_zig() -> PathBuf {
         }
     }
     panic!("zig 0.17.1 executable not found on PATH, ZIG env var, or WinGet packages");
+}
+
+fn locate_zig() -> PathBuf {
+    locate_zig_in(
+        env::var("ZIG").ok(),
+        env::var_os("PATH"),
+        env::var("LOCALAPPDATA").ok(),
+        cfg!(windows),
+    )
 }
 
 fn compile_unit(

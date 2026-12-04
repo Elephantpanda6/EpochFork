@@ -2,28 +2,48 @@
 
 use crate::mux::{CreditWindow, LocalLruCache};
 use crate::proto::{
-    decode_cbor, derive_mac_key, encode_cbor, read_frame, write_frame, CkptChunkMsg,
-    CkptCommitAckResp, CkptCommitReq, CkptDownloadReq, CkptDownloadResp, CkptUploadAckResp,
-    CkptUploadInitReq, CreditGrantMsg, ErrorMsg, Frame, HelloAckMsg, HelloMsg, MsgType,
-    ProtoError, ShardChunkReq, ShardChunkResp, ViewGetReq, ViewGetResp, CONTROL_STREAM, FLAG_EOS,
-    FLAG_MAC,
+    decode_cbor, derive_mac_key, encode_cbor, read_frame, read_frame_with_limit, write_frame,
+    CkptChunkMsg, CkptCommitAckResp, CkptCommitReq, CkptDownloadReq, CkptDownloadResp,
+    CkptUploadAckResp, CkptUploadInitReq, CreditGrantMsg, ErrorMsg, Frame, HelloAckMsg, HelloMsg,
+    MsgType, ProtoError, ShardChunkReq, ShardChunkResp, ViewGetReq, ViewGetResp, CONTROL_STREAM,
+    FLAG_EOS, FLAG_MAC, MAX_PRE_AUTH_PAYLOAD_BYTES,
 };
 use crate::tls::{build_tls13_client_config, generate_tls13_server_config, TlsError};
-use epochfork_ckpt::{branch_dir, load_manifest, manifest_path};
-use epochfork_store::ViewManifest;
+use epochfork_ckpt::{branch_dir, load_manifest, manifest_path, CheckpointManifest};
+use epochfork_core::{
+    atomic_replace, atomic_write_bytes, unique_temp_path, validate_path_component,
+    validate_rel_path, validate_shard_id, validate_view_name, PathSafetyError,
+};
+use epochfork_store::{ShardReader, StoreError, ViewManifest};
 use rustls::pki_types::ServerName;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const INITIAL_CREDIT_BYTES: u64 = 16 * 1024 * 1024;
+pub const INITIAL_CREDIT_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const DEFAULT_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_UPLOADS_PER_CONNECTION: usize = 32;
+const DIGEST_CACHE_MAX_ENTRIES: usize = 4096;
+const UPLOAD_LOCK_MAX_ATTEMPTS: usize = 50;
+const UPLOAD_LOCK_RETRY_TICK: Duration = Duration::from_millis(10);
+
+type DigestCache = Arc<Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, String)>>>;
+type UploadLockTable = Arc<Mutex<HashSet<PathBuf>>>;
 
 #[derive(Debug, Error)]
 pub enum HubError {
@@ -48,33 +68,122 @@ pub enum HubError {
     #[error("checkpoint error: {0}")]
     Ckpt(#[from] epochfork_ckpt::CkptError),
     #[error("store error: {0}")]
-    Store(#[from] epochfork_store::StoreError),
+    Store(#[from] StoreError),
 }
 
-fn sanitize_rel_path(rel: &str) -> Result<PathBuf, HubError> {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return Err(HubError::InvalidPath(rel.to_string()));
+impl From<PathSafetyError> for HubError {
+    fn from(e: PathSafetyError) -> Self {
+        HubError::InvalidPath(e.to_string())
     }
-    let mut clean = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            _ => return Err(HubError::InvalidPath(rel.to_string())),
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
-    if clean.as_os_str().is_empty() {
-        return Err(HubError::InvalidPath(rel.to_string()));
-    }
-    Ok(clean)
 }
 
-fn sanitize_name(name: &str) -> Result<String, HubError> {
-    if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
-        return Err(HubError::InvalidPath(name.to_string()));
+struct UploadTargetLock {
+    table: UploadLockTable,
+    target: PathBuf,
+}
+
+impl Drop for UploadTargetLock {
+    fn drop(&mut self) {
+        let mut guard = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.target);
     }
-    Ok(name.to_string())
+}
+
+async fn acquire_upload_lock(table: &UploadLockTable, target: PathBuf) -> Option<UploadTargetLock> {
+    for attempt in 0..UPLOAD_LOCK_MAX_ATTEMPTS {
+        {
+            let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.insert(target.clone()) {
+                return Some(UploadTargetLock {
+                    table: Arc::clone(table),
+                    target,
+                });
+            }
+        }
+        if attempt + 1 < UPLOAD_LOCK_MAX_ATTEMPTS {
+            tokio::time::sleep(UPLOAD_LOCK_RETRY_TICK).await;
+        }
+    }
+    None
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn join_contained(root: &Path, rel: &Path) -> Result<PathBuf, HubError> {
+    if rel.is_absolute() || rel.as_os_str().is_empty() {
+        return Err(HubError::InvalidPath(rel.display().to_string()));
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(HubError::InvalidPath(rel.display().to_string()));
+        }
+    }
+    let candidate = root.join(rel);
+    ensure_contained_under(root, &candidate)?;
+    Ok(candidate)
+}
+
+fn ensure_contained_under(root: &Path, candidate: &Path) -> Result<(), HubError> {
+    let norm_root = normalize_lexical(root);
+    let norm_cand = normalize_lexical(candidate);
+    if !norm_cand.starts_with(&norm_root) || norm_cand == norm_root {
+        return Err(HubError::InvalidPath(format!(
+            "path '{}' escapes root '{}'",
+            candidate.display(),
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn blake3_file_hex(path: &Path) -> Result<(u64, String), std::io::Error> {
@@ -93,8 +202,55 @@ fn blake3_file_hex(path: &Path) -> Result<(u64, String), std::io::Error> {
     Ok((total, hex::encode(hasher.finalize().as_bytes())))
 }
 
+fn cached_blake3_for_file(
+    cache: &DigestCache,
+    hash_counter: &AtomicU64,
+    path: &Path,
+    file: &mut File,
+    len: u64,
+    mtime: Option<SystemTime>,
+) -> Result<String, std::io::Error> {
+    if mtime.is_some() {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_len, cached_mtime, digest)) = guard.get(path) {
+            if *cached_len == len && *cached_mtime == mtime {
+                return Ok(digest.clone());
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    hash_counter.fetch_add(1, Ordering::Relaxed);
+    let digest = hex::encode(hasher.finalize().as_bytes());
+    if mtime.is_some() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= DIGEST_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (len, mtime, digest.clone()));
+    }
+    Ok(digest)
+}
+
 fn auth_digest(token: &str) -> String {
     hex::encode(blake3::derive_key("epochfork.net.auth.v1", token.as_bytes()))
+}
+
+fn validate_auth_token(token: &str) -> Result<(), HubError> {
+    if token.trim().is_empty() {
+        return Err(HubError::AuthFailed(
+            "auth_token must not be empty or whitespace-only".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -104,17 +260,51 @@ pub struct HubConfig {
     pub auth_token: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct HubLimits {
+    pub max_connections: usize,
+    pub handshake_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
+    pub initial_credit_bytes: u64,
+    pub max_uploads_per_connection: usize,
+}
+
+impl Default for HubLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            initial_credit_bytes: INITIAL_CREDIT_BYTES,
+            max_uploads_per_connection: MAX_UPLOADS_PER_CONNECTION,
+        }
+    }
+}
+
+struct HubState {
+    cfg: HubConfig,
+    limits: HubLimits,
+    digest_cache: DigestCache,
+    digest_hash_computations: Arc<AtomicU64>,
+    active_upload_targets: UploadLockTable,
+}
+
 pub struct RunningHub {
     pub addr: SocketAddr,
     pub cert_blake3_hex: String,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
     join: Option<tokio::task::JoinHandle<()>>,
+    digest_hash_computations: Arc<AtomicU64>,
 }
 
 impl RunningHub {
+    pub fn digest_hash_count(&self) -> u64 {
+        self.digest_hash_computations.load(Ordering::Relaxed)
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
         if let Some(j) = self.join.take() {
             let _ = j.await;
@@ -122,8 +312,19 @@ impl RunningHub {
     }
 }
 
-/// Spawns the TLS 1.3 EpochFork Hub server on `bind_addr`.
+/// Spawns the TLS 1.3 EpochFork Hub server on `bind_addr` with default connection/timeout limits.
 pub async fn start_hub(bind_addr: &str, cfg: HubConfig) -> Result<RunningHub, HubError> {
+    start_hub_with_limits(bind_addr, cfg, HubLimits::default()).await
+}
+
+/// Spawns the TLS 1.3 EpochFork Hub server on `bind_addr` with explicit DoS and flow-control limits.
+pub async fn start_hub_with_limits(
+    bind_addr: &str,
+    cfg: HubConfig,
+    limits: HubLimits,
+) -> Result<RunningHub, HubError> {
+    validate_auth_token(&cfg.auth_token)?;
+
     fs::create_dir_all(cfg.store_root.join("shards"))?;
     fs::create_dir_all(cfg.store_root.join("views"))?;
     fs::create_dir_all(&cfg.ckpt_root)?;
@@ -137,24 +338,74 @@ pub async fn start_hub(bind_addr: &str, cfg: HubConfig) -> Result<RunningHub, Hu
 
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
-    let cfg = Arc::new(cfg);
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let digest_hash_computations = Arc::new(AtomicU64::new(0));
+    let conn_sem = Arc::new(Semaphore::new(limits.max_connections.max(1)));
+    let state = Arc::new(HubState {
+        cfg,
+        limits,
+        digest_cache: Arc::new(Mutex::new(HashMap::new())),
+        digest_hash_computations: Arc::clone(&digest_hash_computations),
+        active_upload_targets: Arc::new(Mutex::new(HashSet::new())),
+    });
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let join = tokio::spawn(async move {
+        let mut join_set = JoinSet::new();
         loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { continue };
-                    let acc = acceptor.clone();
-                    let state = Arc::clone(&cfg);
-                    tokio::spawn(async move {
-                        let Ok(tls_stream) = acc.accept(stream).await else { return };
-                        let _ = handle_connection(tls_stream, state).await;
-                    });
+            let permit = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+
+            let accepted = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    drop(permit);
+                    break;
                 }
-            }
+                res = listener.accept() => res,
+            };
+
+            let (stream, _peer) = match accepted {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(permit);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    }
+                }
+            };
+
+            // Reap finished tasks so JoinSet never accumulates completed handles.
+            while join_set.try_join_next().is_some() {}
+
+            let acc = acceptor.clone();
+            let st = Arc::clone(&state);
+            let mut conn_shutdown = shutdown_rx.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let tls_res = tokio::select! {
+                    _ = conn_shutdown.changed() => return,
+                    res = tokio::time::timeout(st.limits.handshake_timeout, acc.accept(stream)) => res,
+                };
+                let Ok(Ok(tls_stream)) = tls_res else { return };
+                let _ = handle_connection(tls_stream, st, conn_shutdown).await;
+            });
         }
+
+        // Stop accepting new sockets before draining active connection tasks.
+        drop(listener);
+        let drain_timeout = state.limits.shutdown_drain_timeout;
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
     });
 
     Ok(RunningHub {
@@ -162,6 +413,7 @@ pub async fn start_hub(bind_addr: &str, cfg: HubConfig) -> Result<RunningHub, Hu
         cert_blake3_hex,
         shutdown_tx: Some(shutdown_tx),
         join: Some(join),
+        digest_hash_computations,
     })
 }
 
@@ -188,30 +440,83 @@ async fn send_err<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+// Field declaration order matters: `file` drops (closing OS handle) BEFORE `_lock` releases target!
 struct ActiveUpload {
+    run_id: String,
+    branch: String,
+    rel_path: String,
+    total_size: u64,
+    expected_blake3_hex: String,
     final_path: PathBuf,
     part_path: PathBuf,
-    file: File,
+    file: Option<File>,
     written_offset: u64,
+    _lock: UploadTargetLock,
 }
 
 async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
-    cfg: Arc<HubConfig>,
+    state: Arc<HubState>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HubError> {
-    let mac_key = derive_mac_key(&cfg.auth_token);
-    let expected_auth = auth_digest(&cfg.auth_token);
+    let mac_key = derive_mac_key(&state.cfg.auth_token);
+    let expected_auth = auth_digest(&state.cfg.auth_token);
+    let initial_credit = state.limits.initial_credit_bytes.max(1);
     let mut seq = 0u64;
 
-    // 1. Mandatory authenticated Hello handshake on Control Stream 0
-    let hello_frame = read_frame(&mut stream, Some(&mac_key)).await?;
+    // 1. Mandatory authenticated Hello handshake on Control Stream 0 (bounded to 64 KiB + timeout)
+    let hello_frame = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = tokio::time::timeout(
+            state.limits.handshake_timeout,
+            read_frame_with_limit(&mut stream, Some(&mac_key), MAX_PRE_AUTH_PAYLOAD_BYTES),
+        ) => {
+            match res {
+                Ok(Ok(f)) => f,
+                Ok(Err(e)) => return Err(HubError::Proto(e)),
+                Err(_) => return Err(HubError::AuthFailed("handshake timed out".into())),
+            }
+        }
+    };
+
     if hello_frame.msg_type != MsgType::Hello || hello_frame.stream_id != CONTROL_STREAM {
-        send_err(&mut stream, CONTROL_STREAM, &mut seq, Some(&mac_key), 400, "expected Hello").await?;
+        send_err(
+            &mut stream,
+            CONTROL_STREAM,
+            &mut seq,
+            Some(&mac_key),
+            400,
+            "expected Hello",
+        )
+        .await?;
         return Err(HubError::AuthFailed("expected Hello".into()));
     }
     let hello: HelloMsg = decode_cbor(&hello_frame.payload)?;
-    if hello.auth_digest_hex != expected_auth {
-        send_err(&mut stream, CONTROL_STREAM, &mut seq, Some(&mac_key), 401, "invalid token").await?;
+    if hello.protocol_version != 1 {
+        send_err(
+            &mut stream,
+            CONTROL_STREAM,
+            &mut seq,
+            Some(&mac_key),
+            400,
+            format!("unsupported protocol_version {}", hello.protocol_version),
+        )
+        .await?;
+        return Err(HubError::AuthFailed(format!(
+            "unsupported protocol_version {}",
+            hello.protocol_version
+        )));
+    }
+    if !constant_time_eq_bytes(hello.auth_digest_hex.as_bytes(), expected_auth.as_bytes()) {
+        send_err(
+            &mut stream,
+            CONTROL_STREAM,
+            &mut seq,
+            Some(&mac_key),
+            401,
+            "invalid token",
+        )
+        .await?;
         return Err(HubError::AuthFailed("token mismatch".into()));
     }
     seq += 1;
@@ -224,7 +529,7 @@ async fn handle_connection(
             seq,
             payload: encode_cbor(&HelloAckMsg {
                 accepted: true,
-                initial_credit_bytes: INITIAL_CREDIT_BYTES,
+                initial_credit_bytes: initial_credit,
                 server_note: "EpochFork Hub TLS 1.3 ready".into(),
             })?,
         },
@@ -232,39 +537,120 @@ async fn handle_connection(
     )
     .await?;
 
-    let mut uploads: std::collections::HashMap<u32, ActiveUpload> = std::collections::HashMap::new();
+    let mut uploads: HashMap<u32, ActiveUpload> = HashMap::new();
     let mut credits = CreditWindow::new();
 
     // 2. Multiplexed RPC request loop
     loop {
-        let frame = match read_frame(&mut stream, Some(&mac_key)).await {
-            Ok(f) => f,
-            Err(ProtoError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(HubError::Proto(e)),
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let frame = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = read_frame(&mut stream, Some(&mac_key)) => match res {
+                Ok(f) => f,
+                Err(ProtoError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(HubError::Proto(e)),
+            },
         };
         let sid = frame.stream_id;
 
         match frame.msg_type {
             MsgType::CreditGrant => {
-                let g: CreditGrantMsg = decode_cbor(&frame.payload)?;
-                credits.grant(g.target_stream, g.add_bytes);
+                // Clients may not self-grant server-side upload receive credits.
+                send_err(
+                    &mut stream,
+                    sid,
+                    &mut seq,
+                    Some(&mac_key),
+                    400,
+                    "clients cannot self-grant server upload credits",
+                )
+                .await?;
             }
             MsgType::ViewGet => {
                 let req: ViewGetReq = decode_cbor(&frame.payload)?;
-                let safe = req.view_name.replace(['/', '\\', ':'], "_");
-                let vpath = cfg.store_root.join("views").join(format!("{safe}.cbor"));
-                if !vpath.exists() {
-                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 404, format!("view '{}' not found", req.view_name)).await?;
-                    continue;
-                }
-                let manifest_cbor = fs::read(&vpath)?;
-                let vm: ViewManifest = decode_cbor(&manifest_cbor)?;
-                let mut shard_sizes = Vec::with_capacity(vm.shards.len());
-                for s in &vm.shards {
-                    let sp = cfg.store_root.join("shards").join(format!("{}.epfk", s.shard_id));
-                    let sz = fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
-                    shard_sizes.push((s.shard_id.clone(), sz));
-                }
+                let view_name = match validate_view_name(&req.view_name) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let store_root = state.cfg.store_root.clone();
+                let vpath = match join_contained(
+                    &store_root,
+                    &Path::new("views").join(format!("{view_name}.cbor")),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+
+                let view_res = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<u8>, Vec<(String, u64)>), (u32, String)> {
+                        if !vpath.exists() {
+                            return Err((404, format!("view '{view_name}' not found")));
+                        }
+                        let manifest_cbor = fs::read(&vpath).map_err(|e| {
+                            (500, format!("failed to read view '{view_name}': {e}"))
+                        })?;
+                        let vm: ViewManifest = decode_cbor(&manifest_cbor).map_err(|e| {
+                            (500, format!("corrupt view manifest '{view_name}': {e}"))
+                        })?;
+                        if vm.name != view_name || vm.compute_hash() != vm.view_hash {
+                            return Err((
+                                500,
+                                format!("view '{view_name}' manifest failed integrity verification"),
+                            ));
+                        }
+                        let mut shard_sizes = Vec::with_capacity(vm.shards.len());
+                        for s in &vm.shards {
+                            let valid_sid = validate_shard_id(&s.shard_id).map_err(|e| {
+                                (500, format!("invalid shard_id in manifest: {e}"))
+                            })?;
+                            let sp = join_contained(
+                                &store_root,
+                                &Path::new("shards").join(format!("{valid_sid}.epfk")),
+                            )
+                            .map_err(|e| (500, e.to_string()))?;
+                            let meta = fs::metadata(&sp).map_err(|e| {
+                                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                                    404
+                                } else {
+                                    500
+                                };
+                                (
+                                    code,
+                                    format!("shard '{valid_sid}' missing or unreadable: {e}"),
+                                )
+                            })?;
+                            if !meta.is_file() || meta.len() == 0 {
+                                return Err((
+                                    500,
+                                    format!("shard '{valid_sid}' is empty or not a regular file"),
+                                ));
+                            }
+                            shard_sizes.push((valid_sid.to_string(), meta.len()));
+                        }
+                        Ok((manifest_cbor, shard_sizes))
+                    },
+                )
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))?;
+
+                let (manifest_cbor, shard_sizes) = match view_res {
+                    Ok(ok) => ok,
+                    Err((code, msg)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), code, msg).await?;
+                        continue;
+                    }
+                };
+
                 seq += 1;
                 write_frame(
                     &mut stream,
@@ -285,22 +671,75 @@ async fn handle_connection(
             }
             MsgType::ShardChunkReq => {
                 let req: ShardChunkReq = decode_cbor(&frame.payload)?;
-                let safe_id = sanitize_name(&req.shard_id)?;
-                let sp = cfg.store_root.join("shards").join(format!("{safe_id}.epfk"));
-                if !sp.exists() {
-                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 404, format!("shard '{safe_id}' not found")).await?;
-                    continue;
-                }
-                let mut f = File::open(&sp)?;
-                let total_size = f.metadata()?.len();
-                let to_read = (req.length as usize)
-                    .min(4 * 1024 * 1024)
-                    .min(total_size.saturating_sub(req.offset) as usize);
-                let mut buf = vec![0u8; to_read];
-                if to_read > 0 {
-                    f.seek(SeekFrom::Start(req.offset))?;
-                    f.read_exact(&mut buf)?;
-                }
+                let safe_id = match validate_shard_id(&req.shard_id) {
+                    Ok(id) => id.to_string(),
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let sp = match join_contained(
+                    &state.cfg.store_root,
+                    &Path::new("shards").join(format!("{safe_id}.epfk")),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let req_offset = req.offset;
+                let req_len = req.length;
+                let shard_res = tokio::task::spawn_blocking(
+                    move || -> Result<(u64, Vec<u8>), (u32, String)> {
+                        let mut f = match File::open(&sp) {
+                            Ok(f) => f,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                return Err((404, format!("shard '{safe_id}' not found")));
+                            }
+                            Err(e) => {
+                                return Err((
+                                    500,
+                                    format!("failed to open shard '{safe_id}': {e}"),
+                                ));
+                            }
+                        };
+                        let meta = f.metadata().map_err(|e| (500, e.to_string()))?;
+                        let total_size = meta.len();
+                        if !meta.is_file() || total_size == 0 {
+                            return Err((500, format!("shard '{safe_id}' is empty")));
+                        }
+                        if req_offset > total_size {
+                            return Err((
+                                416,
+                                format!("offset {req_offset} past shard size {total_size}"),
+                            ));
+                        }
+                        let to_read = (req_len as usize)
+                            .min(4 * 1024 * 1024)
+                            .min(total_size.saturating_sub(req_offset) as usize);
+                        let mut buf = vec![0u8; to_read];
+                        if to_read > 0 {
+                            f.seek(SeekFrom::Start(req_offset))
+                                .map_err(|e| (500, e.to_string()))?;
+                            f.read_exact(&mut buf).map_err(|e| (500, e.to_string()))?;
+                        }
+                        Ok((total_size, buf))
+                    },
+                )
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))?;
+
+                let (total_size, buf) = match shard_res {
+                    Ok(ok) => ok,
+                    Err((code, msg)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), code, msg).await?;
+                        continue;
+                    }
+                };
+
                 seq += 1;
                 write_frame(
                     &mut stream,
@@ -322,150 +761,462 @@ async fn handle_connection(
             }
             MsgType::CkptUploadInit => {
                 let req: CkptUploadInitReq = decode_cbor(&frame.payload)?;
-                let run_id = sanitize_name(&req.run_id)?;
-                let branch = sanitize_name(&req.branch)?;
-                let rel = sanitize_rel_path(&req.rel_path)?;
-                let bdir = branch_dir(&cfg.ckpt_root, &run_id, &branch);
-                let final_path = bdir.join(&rel);
-                if let Some(parent) = final_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-
-                // Check if already committed with exact matching BLAKE3
-                if final_path.exists() {
-                    if let Ok((sz, digest)) = blake3_file_hex(&final_path) {
-                        if sz == req.total_size && digest == req.expected_blake3_hex {
-                            seq += 1;
-                            write_frame(
-                                &mut stream,
-                                &Frame {
-                                    stream_id: sid,
-                                    msg_type: MsgType::CkptUploadAck,
-                                    flags: FLAG_MAC | FLAG_EOS,
-                                    seq,
-                                    payload: encode_cbor(&CkptUploadAckResp {
-                                        already_committed: true,
-                                        resume_offset: sz,
-                                        credit_bytes: INITIAL_CREDIT_BYTES,
-                                    })?,
-                                },
-                                Some(&mac_key),
-                            )
-                            .await?;
-                            continue;
-                        }
-                    }
-                }
-
-                let fname = final_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("blob");
-                let part_path = final_path.with_file_name(format!(".upload_{fname}.part"));
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(&part_path)?;
-                let mut resume_offset = file.metadata()?.len();
-                if resume_offset > req.total_size {
-                    file.set_len(0)?;
-                    resume_offset = 0;
-                }
-                file.seek(SeekFrom::Start(resume_offset))?;
-
-                uploads.insert(
-                    sid,
-                    ActiveUpload {
-                        final_path,
-                        part_path,
-                        file,
-                        written_offset: resume_offset,
-                    },
-                );
-                credits.grant(sid, INITIAL_CREDIT_BYTES);
-
-                seq += 1;
-                write_frame(
-                    &mut stream,
-                    &Frame {
-                        stream_id: sid,
-                        msg_type: MsgType::CkptUploadAck,
-                        flags: FLAG_MAC,
-                        seq,
-                        payload: encode_cbor(&CkptUploadAckResp {
-                            already_committed: false,
-                            resume_offset,
-                            credit_bytes: INITIAL_CREDIT_BYTES,
-                        })?,
-                    },
-                    Some(&mac_key),
-                )
-                .await?;
-            }
-            MsgType::CkptChunk => {
-                let msg: CkptChunkMsg = decode_cbor(&frame.payload)?;
-                let Some(up) = uploads.get_mut(&sid) else {
-                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, "no active upload on stream").await?;
-                    continue;
-                };
-                if msg.offset != up.written_offset {
-                    up.file.seek(SeekFrom::Start(msg.offset))?;
-                    up.written_offset = msg.offset;
-                }
-                up.file.write_all(&msg.data)?;
-                up.written_offset += msg.data.len() as u64;
-                // Periodically replenish client flow-control credit
-                if !credits.try_consume(sid, msg.data.len() as u64) || credits.available(sid) < INITIAL_CREDIT_BYTES / 2 {
-                    credits.grant(sid, INITIAL_CREDIT_BYTES);
-                    seq += 1;
-                    write_frame(
-                        &mut stream,
-                        &Frame {
-                            stream_id: CONTROL_STREAM,
-                            msg_type: MsgType::CreditGrant,
-                            flags: FLAG_MAC,
-                            seq,
-                            payload: encode_cbor(&CreditGrantMsg {
-                                target_stream: sid,
-                                add_bytes: INITIAL_CREDIT_BYTES,
-                            })?,
-                        },
-                        Some(&mac_key),
-                    )
-                    .await?;
-                }
-            }
-            MsgType::CkptCommit => {
-                let req: CkptCommitReq = decode_cbor(&frame.payload)?;
-                let Some(up) = uploads.remove(&sid) else {
-                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, "no active upload to commit").await?;
-                    continue;
-                };
-                up.file.sync_all()?;
-                drop(up.file);
-
-                let (committed_bytes, verified_blake3_hex) = blake3_file_hex(&up.part_path)?;
-                if verified_blake3_hex != req.expected_blake3_hex {
-                    let _ = fs::remove_file(&up.part_path);
+                if uploads.contains_key(&sid) {
                     send_err(
                         &mut stream,
                         sid,
                         &mut seq,
                         Some(&mac_key),
-                        422,
+                        400,
+                        "stream already has an active upload",
+                    )
+                    .await?;
+                    continue;
+                }
+                if uploads.len() >= state.limits.max_uploads_per_connection {
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        429,
+                        "too many concurrent active uploads on connection",
+                    )
+                    .await?;
+                    continue;
+                }
+                if !is_valid_blake3_hex(&req.expected_blake3_hex) {
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        400,
+                        "expected_blake3_hex must be 64 lowercase hex characters",
+                    )
+                    .await?;
+                    continue;
+                }
+                let (run_id, branch, rel) = match (
+                    validate_path_component("run_id", &req.run_id),
+                    validate_path_component("branch", &req.branch),
+                    validate_rel_path("rel_path", &req.rel_path),
+                ) {
+                    (Ok(r), Ok(b), Ok(p)) => (r.to_string(), b.to_string(), p),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let rel_under_ckpt = Path::new(&run_id).join("branches").join(&branch).join(&rel);
+                let final_path = match join_contained(&state.cfg.ckpt_root, &rel_under_ckpt) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let fname = match final_path.file_name().and_then(|s| s.to_str()) {
+                    Some(f) if !f.is_empty() => f.to_string(),
+                    _ => {
+                        send_err(
+                            &mut stream,
+                            sid,
+                            &mut seq,
+                            Some(&mac_key),
+                            400,
+                            "invalid upload filename",
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                let digest16 = &req.expected_blake3_hex[..16];
+                let part_path = final_path.with_file_name(format!(".upload_{fname}.{digest16}.part"));
+                if let Err(e) = ensure_contained_under(&state.cfg.ckpt_root, &part_path) {
+                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                        .await?;
+                    continue;
+                }
+
+                let Some(target_lock) =
+                    acquire_upload_lock(&state.active_upload_targets, final_path.clone()).await
+                else {
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        409,
+                        format!("upload already in progress for '{}'", req.rel_path),
+                    )
+                    .await?;
+                    continue;
+                };
+
+                let final_clone = final_path.clone();
+                let part_clone = part_path.clone();
+                let total_size = req.total_size;
+                let expected_hex = req.expected_blake3_hex.clone();
+                let digest_cache = Arc::clone(&state.digest_cache);
+                let hash_counter = Arc::clone(&state.digest_hash_computations);
+
+                enum InitOutcome {
+                    AlreadyCommitted(u64),
+                    OpenPart { file: File, resume_offset: u64 },
+                }
+
+                let init_res = tokio::task::spawn_blocking(move || -> Result<InitOutcome, std::io::Error> {
+                    if let Some(parent) = final_clone.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    if final_clone.exists() {
+                        if let Ok(mut existing) = File::open(&final_clone) {
+                            if let Ok(meta) = existing.metadata() {
+                                if meta.is_file() && meta.len() == total_size {
+                                    let mtime = meta.modified().ok();
+                                    if let Ok(digest) = cached_blake3_for_file(
+                                        &digest_cache,
+                                        &hash_counter,
+                                        &final_clone,
+                                        &mut existing,
+                                        total_size,
+                                        mtime,
+                                    ) {
+                                        if digest == expected_hex {
+                                            return Ok(InitOutcome::AlreadyCommitted(total_size));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .open(&part_clone)?;
+                    let mut resume_offset = file.metadata()?.len();
+                    if resume_offset > total_size {
+                        file.set_len(0)?;
+                        resume_offset = 0;
+                    }
+                    file.seek(SeekFrom::Start(resume_offset))?;
+                    Ok(InitOutcome::OpenPart {
+                        file,
+                        resume_offset,
+                    })
+                })
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))??;
+
+                match init_res {
+                    InitOutcome::AlreadyCommitted(sz) => {
+                        drop(target_lock);
+                        seq += 1;
+                        write_frame(
+                            &mut stream,
+                            &Frame {
+                                stream_id: sid,
+                                msg_type: MsgType::CkptUploadAck,
+                                flags: FLAG_MAC | FLAG_EOS,
+                                seq,
+                                payload: encode_cbor(&CkptUploadAckResp {
+                                    already_committed: true,
+                                    resume_offset: sz,
+                                    credit_bytes: initial_credit,
+                                })?,
+                            },
+                            Some(&mac_key),
+                        )
+                        .await?;
+                    }
+                    InitOutcome::OpenPart {
+                        file,
+                        resume_offset,
+                    } => {
+                        uploads.insert(
+                            sid,
+                            ActiveUpload {
+                                run_id,
+                                branch,
+                                rel_path: req.rel_path,
+                                total_size,
+                                expected_blake3_hex: req.expected_blake3_hex,
+                                final_path,
+                                part_path,
+                                file: Some(file),
+                                written_offset: resume_offset,
+                                _lock: target_lock,
+                            },
+                        );
+                        credits.remove(sid);
+                        credits.grant(sid, initial_credit);
+
+                        seq += 1;
+                        write_frame(
+                            &mut stream,
+                            &Frame {
+                                stream_id: sid,
+                                msg_type: MsgType::CkptUploadAck,
+                                flags: FLAG_MAC,
+                                seq,
+                                payload: encode_cbor(&CkptUploadAckResp {
+                                    already_committed: false,
+                                    resume_offset,
+                                    credit_bytes: initial_credit,
+                                })?,
+                            },
+                            Some(&mac_key),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            MsgType::CkptChunk => {
+                let msg: CkptChunkMsg = decode_cbor(&frame.payload)?;
+                let Some(up) = uploads.get_mut(&sid) else {
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        400,
+                        "no active upload on stream",
+                    )
+                    .await?;
+                    continue;
+                };
+
+                let chunk_len = msg.data.len() as u64;
+                let avail_before = credits.available(sid);
+                if !credits.try_consume(sid, chunk_len) {
+                    uploads.remove(&sid);
+                    credits.remove(sid);
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        429,
                         format!(
-                            "BLAKE3 mismatch on commit: expected {}, got {}",
-                            req.expected_blake3_hex, verified_blake3_hex
+                            "flow-control credit exceeded on stream {sid}: chunk {chunk_len}B > available {avail_before}B"
                         ),
                     )
                     .await?;
                     continue;
                 }
-                if up.final_path.exists() {
-                    let _ = fs::remove_file(&up.final_path);
+
+                let end_offset = match msg.offset.checked_add(chunk_len) {
+                    Some(end) if msg.offset == up.written_offset && end <= up.total_size => end,
+                    _ => {
+                        let expected_off = up.written_offset;
+                        let total_sz = up.total_size;
+                        uploads.remove(&sid);
+                        credits.remove(sid);
+                        send_err(
+                            &mut stream,
+                            sid,
+                            &mut seq,
+                            Some(&mac_key),
+                            400,
+                            format!(
+                                "invalid chunk range [{}..+{chunk_len}) for expected offset {expected_off} and total_size {total_sz}",
+                                msg.offset
+                            ),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+
+                let Some(mut file) = up.file.take() else {
+                    uploads.remove(&sid);
+                    credits.remove(sid);
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        500,
+                        "active upload file handle missing",
+                    )
+                    .await?;
+                    continue;
+                };
+                let data = msg.data;
+                let write_res = tokio::task::spawn_blocking(move || -> Result<File, std::io::Error> {
+                    if !data.is_empty() {
+                        file.write_all(&data)?;
+                    }
+                    Ok(file)
+                })
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))?;
+
+                match write_res {
+                    Ok(file) => {
+                        up.file = Some(file);
+                        up.written_offset = end_offset;
+                    }
+                    Err(e) => {
+                        uploads.remove(&sid);
+                        credits.remove(sid);
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 500, e.to_string())
+                            .await?;
+                        continue;
+                    }
                 }
-                fs::rename(&up.part_path, &up.final_path)?;
+
+                // Replenish flow-control credits cleanly as chunks are written.
+                let avail_after = credits.available(sid);
+                if avail_after <= initial_credit / 2 {
+                    let add = initial_credit.saturating_sub(avail_after);
+                    if add > 0 {
+                        credits.grant(sid, add);
+                        seq += 1;
+                        write_frame(
+                            &mut stream,
+                            &Frame {
+                                stream_id: CONTROL_STREAM,
+                                msg_type: MsgType::CreditGrant,
+                                flags: FLAG_MAC,
+                                seq,
+                                payload: encode_cbor(&CreditGrantMsg {
+                                    target_stream: sid,
+                                    add_bytes: add,
+                                })?,
+                            },
+                            Some(&mac_key),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            MsgType::CkptCommit => {
+                let req: CkptCommitReq = decode_cbor(&frame.payload)?;
+                if let Err(e) = validate_path_component("run_id", &req.run_id)
+                    .and_then(|_| validate_path_component("branch", &req.branch))
+                    .and_then(|_| validate_rel_path("rel_path", &req.rel_path))
+                {
+                    uploads.remove(&sid);
+                    credits.remove(sid);
+                    send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                        .await?;
+                    continue;
+                }
+                if !is_valid_blake3_hex(&req.expected_blake3_hex) {
+                    uploads.remove(&sid);
+                    credits.remove(sid);
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        400,
+                        "expected_blake3_hex must be 64 lowercase hex characters",
+                    )
+                    .await?;
+                    continue;
+                }
+
+                let Some(mut up) = uploads.remove(&sid) else {
+                    credits.remove(sid);
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        400,
+                        "no active upload to commit",
+                    )
+                    .await?;
+                    continue;
+                };
+                credits.remove(sid);
+
+                if req.run_id != up.run_id
+                    || req.branch != up.branch
+                    || req.rel_path != up.rel_path
+                    || req.expected_blake3_hex != up.expected_blake3_hex
+                {
+                    send_err(
+                        &mut stream,
+                        sid,
+                        &mut seq,
+                        Some(&mac_key),
+                        400,
+                        "commit metadata does not match active upload",
+                    )
+                    .await?;
+                    continue;
+                }
+
+                let part_path = up.part_path.clone();
+                let final_path = up.final_path.clone();
+                let expected_size = up.total_size;
+                let expected_hex = up.expected_blake3_hex.clone();
+                let file_opt = up.file.take();
+                let digest_cache = Arc::clone(&state.digest_cache);
+
+                let commit_res = tokio::task::spawn_blocking(
+                    move || -> Result<(u64, String), (u32, String)> {
+                        if let Some(f) = file_opt {
+                            f.sync_all().map_err(|e| (500, e.to_string()))?;
+                            drop(f);
+                        }
+                        let (committed_bytes, verified_blake3_hex) =
+                            blake3_file_hex(&part_path).map_err(|e| (500, e.to_string()))?;
+                        if committed_bytes != expected_size {
+                            let _ = fs::remove_file(&part_path);
+                            return Err((
+                                422,
+                                format!(
+                                    "size mismatch on commit: expected {expected_size} bytes, got {committed_bytes} bytes"
+                                ),
+                            ));
+                        }
+                        if verified_blake3_hex != expected_hex {
+                            let _ = fs::remove_file(&part_path);
+                            return Err((
+                                422,
+                                format!(
+                                    "BLAKE3 mismatch on commit: expected {expected_hex}, got {verified_blake3_hex}"
+                                ),
+                            ));
+                        }
+                        atomic_replace(&part_path, &final_path)
+                            .map_err(|e| (500, format!("atomic_replace failed: {e}")))?;
+
+                        let mut cache_guard = digest_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache_guard.remove(&final_path);
+                        if let Ok(meta) = fs::metadata(&final_path) {
+                            if let Ok(mtime) = meta.modified() {
+                                cache_guard.insert(
+                                    final_path,
+                                    (committed_bytes, Some(mtime), verified_blake3_hex.clone()),
+                                );
+                            }
+                        }
+                        Ok((committed_bytes, verified_blake3_hex))
+                    },
+                )
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))?;
+
+                // Explicitly drop `up` (releasing UploadTargetLock) after atomic_replace finishes.
+                drop(up);
+
+                let (committed_bytes, verified_blake3_hex) = match commit_res {
+                    Ok(ok) => ok,
+                    Err((code, msg)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), code, msg).await?;
+                        continue;
+                    }
+                };
 
                 seq += 1;
                 write_frame(
@@ -486,11 +1237,83 @@ async fn handle_connection(
             }
             MsgType::CkptDownloadReq => {
                 let req: CkptDownloadReq = decode_cbor(&frame.payload)?;
-                let run_id = sanitize_name(&req.run_id)?;
-                let branch = sanitize_name(&req.branch)?;
-                let rel = sanitize_rel_path(&req.rel_path)?;
-                let fp = branch_dir(&cfg.ckpt_root, &run_id, &branch).join(&rel);
-                if !fp.exists() {
+                let (run_id, branch, rel) = match (
+                    validate_path_component("run_id", &req.run_id),
+                    validate_path_component("branch", &req.branch),
+                    validate_rel_path("rel_path", &req.rel_path),
+                ) {
+                    (Ok(r), Ok(b), Ok(p)) => (r.to_string(), b.to_string(), p),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+                let rel_under_ckpt = Path::new(&run_id).join("branches").join(&branch).join(&rel);
+                let fp = match join_contained(&state.cfg.ckpt_root, &rel_under_ckpt) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), 400, e.to_string())
+                            .await?;
+                        continue;
+                    }
+                };
+
+                let req_offset = req.offset;
+                let req_len = req.length;
+                let digest_cache = Arc::clone(&state.digest_cache);
+                let hash_counter = Arc::clone(&state.digest_hash_computations);
+
+                let dl_res = tokio::task::spawn_blocking(
+                    move || -> Result<Option<(u64, String, Vec<u8>)>, (u32, String)> {
+                        let mut f = match File::open(&fp) {
+                            Ok(f) => f,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                            Err(e) => return Err((500, e.to_string())),
+                        };
+                        let meta = f.metadata().map_err(|e| (500, e.to_string()))?;
+                        if !meta.is_file() {
+                            return Ok(None);
+                        }
+                        let total_size = meta.len();
+                        if req_offset > total_size {
+                            return Err((
+                                416,
+                                format!("offset {req_offset} past file size {total_size}"),
+                            ));
+                        }
+                        let mtime = meta.modified().ok();
+                        let blake3_hex = cached_blake3_for_file(
+                            &digest_cache,
+                            &hash_counter,
+                            &fp,
+                            &mut f,
+                            total_size,
+                            mtime,
+                        )
+                        .map_err(|e| (500, e.to_string()))?;
+                        let to_read = (req_len as usize)
+                            .min(4 * 1024 * 1024)
+                            .min(total_size.saturating_sub(req_offset) as usize);
+                        let mut data = vec![0u8; to_read];
+                        if to_read > 0 {
+                            f.seek(SeekFrom::Start(req_offset))
+                                .map_err(|e| (500, e.to_string()))?;
+                            f.read_exact(&mut data).map_err(|e| (500, e.to_string()))?;
+                        }
+                        Ok(Some((total_size, blake3_hex, data)))
+                    },
+                )
+                .await
+                .map_err(|e| HubError::Io(std::io::Error::other(e.to_string())))?;
+
+                let Some((total_size, blake3_hex, data)) = (match dl_res {
+                    Ok(opt) => opt,
+                    Err((code, msg)) => {
+                        send_err(&mut stream, sid, &mut seq, Some(&mac_key), code, msg).await?;
+                        continue;
+                    }
+                }) else {
                     seq += 1;
                     write_frame(
                         &mut stream,
@@ -511,17 +1334,8 @@ async fn handle_connection(
                     )
                     .await?;
                     continue;
-                }
-                let (total_size, blake3_hex) = blake3_file_hex(&fp)?;
-                let mut f = File::open(&fp)?;
-                let to_read = (req.length as usize)
-                    .min(4 * 1024 * 1024)
-                    .min(total_size.saturating_sub(req.offset) as usize);
-                let mut data = vec![0u8; to_read];
-                if to_read > 0 {
-                    f.seek(SeekFrom::Start(req.offset))?;
-                    f.read_exact(&mut data)?;
-                }
+                };
+
                 seq += 1;
                 write_frame(
                     &mut stream,
@@ -565,7 +1379,7 @@ pub struct HubClient {
     cert_blake3_hex: String,
     auth_token: String,
     mac_key: [u8; 32],
-    stream: tokio_rustls::client::TlsStream<TcpStream>,
+    stream: Option<tokio_rustls::client::TlsStream<TcpStream>>,
     seq: u64,
     next_stream_id: u32,
     credits: CreditWindow,
@@ -585,6 +1399,7 @@ impl HubClient {
         cert_blake3_hex: &str,
         auth_token: &str,
     ) -> Result<Self, HubError> {
+        validate_auth_token(auth_token)?;
         let tls_cfg = build_tls13_client_config(cert_blake3_hex)?;
         let connector = TlsConnector::from(tls_cfg);
         let tcp = TcpStream::connect(addr).await?;
@@ -619,6 +1434,14 @@ impl HubClient {
                 message: em.message,
             });
         }
+        if ack_frame.stream_id != CONTROL_STREAM || ack_frame.msg_type != MsgType::HelloAck {
+            return Err(HubError::Proto(ProtoError::UnexpectedFrame {
+                expected_stream: CONTROL_STREAM,
+                actual_stream: ack_frame.stream_id,
+                expected_type: MsgType::HelloAck,
+                actual_type: ack_frame.msg_type,
+            }));
+        }
         let ack: HelloAckMsg = decode_cbor(&ack_frame.payload)?;
         if !ack.accepted {
             return Err(HubError::AuthFailed(ack.server_note));
@@ -632,7 +1455,7 @@ impl HubClient {
             cert_blake3_hex: cert_blake3_hex.to_string(),
             auth_token: auth_token.to_string(),
             mac_key,
-            stream: tls_stream,
+            stream: Some(tls_stream),
             seq,
             next_stream_id: 1,
             credits,
@@ -640,11 +1463,26 @@ impl HubClient {
     }
 
     pub async fn reconnect(&mut self) -> Result<(), HubError> {
+        // Cleanly shut down and drop the old TLS stream BEFORE opening the fresh connection.
+        if let Some(mut old) = self.stream.take() {
+            let _ = old.shutdown().await;
+            drop(old);
+        }
+        self.credits = CreditWindow::new();
         let fresh = Self::connect(&self.addr, &self.cert_blake3_hex, &self.auth_token).await?;
         self.stream = fresh.stream;
         self.seq = fresh.seq;
         self.credits = fresh.credits;
         Ok(())
+    }
+
+    fn stream_mut(&mut self) -> Result<&mut tokio_rustls::client::TlsStream<TcpStream>, HubError> {
+        self.stream.as_mut().ok_or_else(|| {
+            HubError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "hub client stream is disconnected",
+            ))
+        })
     }
 
     fn alloc_stream_id(&mut self) -> u32 {
@@ -653,9 +1491,20 @@ impl HubClient {
         id
     }
 
-    async fn read_non_control(&mut self) -> Result<Frame, HubError> {
+    async fn send_frame(&mut self, frame: &Frame) -> Result<(), HubError> {
+        let mac_key = self.mac_key;
+        write_frame(self.stream_mut()?, frame, Some(&mac_key)).await?;
+        Ok(())
+    }
+
+    async fn read_expected(
+        &mut self,
+        expected_sid: u32,
+        expected_msg_type: MsgType,
+    ) -> Result<Frame, HubError> {
         loop {
-            let f = read_frame(&mut self.stream, Some(&self.mac_key)).await?;
+            let mac_key = self.mac_key;
+            let f = read_frame(self.stream_mut()?, Some(&mac_key)).await?;
             if f.stream_id == CONTROL_STREAM && f.msg_type == MsgType::CreditGrant {
                 let g: CreditGrantMsg = decode_cbor(&f.payload)?;
                 self.credits.grant(g.target_stream, g.add_bytes);
@@ -668,8 +1517,52 @@ impl HubClient {
                     message: em.message,
                 });
             }
+            if f.stream_id != expected_sid || f.msg_type != expected_msg_type {
+                return Err(HubError::Proto(ProtoError::UnexpectedFrame {
+                    expected_stream: expected_sid,
+                    actual_stream: f.stream_id,
+                    expected_type: expected_msg_type,
+                    actual_type: f.msg_type,
+                }));
+            }
             return Ok(f);
         }
+    }
+
+    async fn wait_for_credit(&mut self, sid: u32) -> Result<(), HubError> {
+        while self.credits.available(sid) == 0 {
+            let mac_key = self.mac_key;
+            let f = read_frame(self.stream_mut()?, Some(&mac_key)).await?;
+            if f.msg_type == MsgType::Error {
+                let em: ErrorMsg = decode_cbor(&f.payload)?;
+                return Err(HubError::Remote {
+                    code: em.code,
+                    message: em.message,
+                });
+            }
+            if f.stream_id == CONTROL_STREAM && f.msg_type == MsgType::CreditGrant {
+                let g: CreditGrantMsg = decode_cbor(&f.payload)?;
+                if g.add_bytes == 0 {
+                    return Err(HubError::Remote {
+                        code: 400,
+                        message: "hub sent zero-byte credit grant".into(),
+                    });
+                }
+                self.credits.grant(g.target_stream, g.add_bytes);
+                continue;
+            }
+            return Err(HubError::Proto(ProtoError::UnexpectedFrame {
+                expected_stream: CONTROL_STREAM,
+                actual_stream: f.stream_id,
+                expected_type: MsgType::CreditGrant,
+                actual_type: f.msg_type,
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn tracked_credit_streams(&self) -> usize {
+        self.credits.tracked_streams()
     }
 
     /// Streams an MVCC view manifest + all missing `.epfk` shards into a bounded local LRU cache.
@@ -678,75 +1571,196 @@ impl HubClient {
         view_name: &str,
         cache: &mut LocalLruCache,
     ) -> Result<ViewManifest, HubError> {
+        let valid_view = validate_view_name(view_name)?;
         let sid = self.alloc_stream_id();
         self.seq += 1;
-        write_frame(
-            &mut self.stream,
-            &Frame {
-                stream_id: sid,
-                msg_type: MsgType::ViewGet,
-                flags: FLAG_MAC,
-                seq: self.seq,
-                payload: encode_cbor(&ViewGetReq {
-                    view_name: view_name.to_string(),
-                })?,
-            },
-            Some(&self.mac_key),
-        )
-        .await?;
+        let req_frame = Frame {
+            stream_id: sid,
+            msg_type: MsgType::ViewGet,
+            flags: FLAG_MAC,
+            seq: self.seq,
+            payload: encode_cbor(&ViewGetReq {
+                view_name: valid_view.to_string(),
+            })?,
+        };
+        self.send_frame(&req_frame).await?;
 
-        let resp_frame = self.read_non_control().await?;
+        let resp_frame = self.read_expected(sid, MsgType::ViewResp).await?;
         let resp: ViewGetResp = decode_cbor(&resp_frame.payload)?;
         let vm: ViewManifest = decode_cbor(&resp.manifest_cbor)?;
 
-        let safe = view_name.replace(['/', '\\', ':'], "_");
-        let vpath = cache.root().join("views").join(format!("{safe}.cbor"));
-        fs::write(&vpath, &resp.manifest_cbor)?;
+        if resp.view_name != valid_view || vm.name != valid_view {
+            return Err(HubError::Integrity {
+                path: valid_view.to_string(),
+                expected: valid_view.to_string(),
+                actual: vm.name,
+            });
+        }
+        let computed_hash = vm.compute_hash();
+        if computed_hash != vm.view_hash {
+            return Err(HubError::Integrity {
+                path: valid_view.to_string(),
+                expected: hex::encode(vm.view_hash),
+                actual: hex::encode(computed_hash),
+            });
+        }
 
-        for (shard_id, expected_size) in resp.shard_sizes {
-            let local_sp = cache.shard_path(&shard_id);
-            if local_sp.exists() && fs::metadata(&local_sp).map(|m| m.len()).unwrap_or(0) == expected_size {
-                cache.touch(&shard_id, expected_size);
-                continue;
+        let mut size_map: HashMap<String, u64> = HashMap::with_capacity(resp.shard_sizes.len());
+        for (shard_id, sz) in resp.shard_sizes {
+            let valid_sid = validate_shard_id(&shard_id)?;
+            if sz == 0 {
+                return Err(HubError::Integrity {
+                    path: valid_sid.to_string(),
+                    expected: "> 0 bytes".into(),
+                    actual: "0 bytes".into(),
+                });
             }
-            let tmp_sp = local_sp.with_extension("epfk.tmp");
-            let mut out = File::create(&tmp_sp)?;
+            if let Some(prev) = size_map.insert(valid_sid.to_string(), sz) {
+                if prev != sz {
+                    return Err(HubError::Integrity {
+                        path: valid_sid.to_string(),
+                        expected: format!("{prev} bytes"),
+                        actual: format!("{sz} bytes"),
+                    });
+                }
+            }
+        }
+
+        // Verify all shards listed in `vm.shards` are valid and covered by `resp.shard_sizes` with size > 0.
+        let mut plan: Vec<(String, [u8; 32], u64)> = Vec::with_capacity(vm.shards.len());
+        for sref in &vm.shards {
+            let valid_sid = validate_shard_id(&sref.shard_id)?;
+            let Some(&expected_size) = size_map.get(valid_sid) else {
+                return Err(HubError::Integrity {
+                    path: valid_sid.to_string(),
+                    expected: "shard size present in ViewGetResp".into(),
+                    actual: "missing".into(),
+                });
+            };
+            if expected_size == 0 {
+                return Err(HubError::Integrity {
+                    path: valid_sid.to_string(),
+                    expected: "> 0 bytes".into(),
+                    actual: "0 bytes".into(),
+                });
+            }
+            plan.push((valid_sid.to_string(), sref.merkle_root, expected_size));
+        }
+
+        // Download and verify ALL shards BEFORE committing `views/{view_name}.cbor`.
+        for (shard_id, expected_merkle, expected_size) in plan {
+            let local_sp = cache.shard_path(&shard_id)?;
+            if local_sp.exists()
+                && fs::metadata(&local_sp).map(|m| m.len()).unwrap_or(0) == expected_size
+            {
+                let cached_valid = match ShardReader::open(&local_sp) {
+                    Ok(reader) => {
+                        reader.merkle_root == expected_merkle && reader.verify_integrity().is_ok()
+                    }
+                    Err(_) => false,
+                };
+                if cached_valid {
+                    cache.touch(&shard_id, expected_size);
+                    continue;
+                }
+                // Cached shard failed verification; re-download and atomically replace below.
+            }
+
+            let tmp_sp = unique_temp_path(&local_sp, "shard");
+            let mut tmp_guard = TempFileGuard::new(tmp_sp.clone());
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_sp)?;
             let mut offset = 0u64;
             let sh_sid = self.alloc_stream_id();
             while offset < expected_size {
                 self.seq += 1;
-                write_frame(
-                    &mut self.stream,
-                    &Frame {
-                        stream_id: sh_sid,
-                        msg_type: MsgType::ShardChunkReq,
-                        flags: FLAG_MAC,
-                        seq: self.seq,
-                        payload: encode_cbor(&ShardChunkReq {
-                            shard_id: shard_id.clone(),
-                            offset,
-                            length: DEFAULT_CHUNK_BYTES as u32,
-                        })?,
-                    },
-                    Some(&self.mac_key),
-                )
-                .await?;
-                let cframe = self.read_non_control().await?;
+                let chunk_req = Frame {
+                    stream_id: sh_sid,
+                    msg_type: MsgType::ShardChunkReq,
+                    flags: FLAG_MAC,
+                    seq: self.seq,
+                    payload: encode_cbor(&ShardChunkReq {
+                        shard_id: shard_id.clone(),
+                        offset,
+                        length: DEFAULT_CHUNK_BYTES as u32,
+                    })?,
+                };
+                self.send_frame(&chunk_req).await?;
+                let cframe = self.read_expected(sh_sid, MsgType::ShardChunkResp).await?;
                 let chunk: ShardChunkResp = decode_cbor(&cframe.payload)?;
+                if chunk.shard_id != shard_id {
+                    return Err(HubError::Integrity {
+                        path: shard_id.clone(),
+                        expected: shard_id,
+                        actual: chunk.shard_id,
+                    });
+                }
+                if chunk.offset != offset {
+                    return Err(HubError::Integrity {
+                        path: shard_id,
+                        expected: format!("offset {offset}"),
+                        actual: format!("offset {}", chunk.offset),
+                    });
+                }
+                if chunk.total_size != expected_size {
+                    return Err(HubError::Integrity {
+                        path: shard_id,
+                        expected: format!("total_size {expected_size}"),
+                        actual: format!("total_size {}", chunk.total_size),
+                    });
+                }
                 if chunk.data.is_empty() {
                     break;
                 }
+                let next_offset = offset
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or_else(|| HubError::Integrity {
+                        path: shard_id.clone(),
+                        expected: format!("<= {expected_size}"),
+                        actual: "offset overflow".into(),
+                    })?;
+                if next_offset > expected_size {
+                    return Err(HubError::Integrity {
+                        path: shard_id,
+                        expected: format!("<= {expected_size} bytes"),
+                        actual: format!("{next_offset} bytes"),
+                    });
+                }
                 out.write_all(&chunk.data)?;
-                offset += chunk.data.len() as u64;
+                offset = next_offset;
             }
             out.sync_all()?;
             drop(out);
-            if local_sp.exists() {
-                let _ = fs::remove_file(&local_sp);
+
+            if offset != expected_size {
+                return Err(HubError::Integrity {
+                    path: shard_id,
+                    expected: format!("{expected_size} bytes"),
+                    actual: format!("{offset} bytes"),
+                });
             }
-            fs::rename(&tmp_sp, &local_sp)?;
+
+            {
+                let reader = ShardReader::open(&tmp_sp).map_err(StoreError::Shard)?;
+                if reader.merkle_root != expected_merkle {
+                    return Err(HubError::Integrity {
+                        path: shard_id,
+                        expected: hex::encode(expected_merkle),
+                        actual: hex::encode(reader.merkle_root),
+                    });
+                }
+                reader.verify_integrity().map_err(StoreError::Shard)?;
+            }
+
+            atomic_replace(&tmp_sp, &local_sp)?;
+            tmp_guard.disarm();
             cache.touch(&shard_id, offset);
         }
+
+        let vpath = cache.root().join("views").join(format!("{valid_view}.cbor"));
+        atomic_write_bytes(&vpath, &resp.manifest_cbor)?;
         Ok(vm)
     }
 
@@ -759,35 +1773,73 @@ impl HubClient {
         local_path: &Path,
         interrupt_after_bytes: Option<u64>,
     ) -> Result<(u64, u64, bool), HubError> {
-        let (total_size, expected_blake3_hex) = blake3_file_hex(local_path)?;
-        let sid = self.alloc_stream_id();
-        self.seq += 1;
-        write_frame(
-            &mut self.stream,
-            &Frame {
-                stream_id: sid,
-                msg_type: MsgType::CkptUploadInit,
-                flags: FLAG_MAC,
-                seq: self.seq,
-                payload: encode_cbor(&CkptUploadInitReq {
-                    run_id: run_id.to_string(),
-                    branch: branch.to_string(),
-                    rel_path: rel_path.to_string(),
-                    total_size,
-                    expected_blake3_hex: expected_blake3_hex.clone(),
-                })?,
-            },
-            Some(&self.mac_key),
-        )
-        .await?;
+        validate_path_component("run_id", run_id)?;
+        validate_path_component("branch", branch)?;
+        validate_rel_path("rel_path", rel_path)?;
 
-        let ack_frame = self.read_non_control().await?;
+        let sid = self.alloc_stream_id();
+        let res = self
+            .upload_file_resumable_inner(
+                sid,
+                run_id,
+                branch,
+                rel_path,
+                local_path,
+                interrupt_after_bytes,
+            )
+            .await;
+        self.credits.remove(sid);
+        res
+    }
+
+    async fn upload_file_resumable_inner(
+        &mut self,
+        sid: u32,
+        run_id: &str,
+        branch: &str,
+        rel_path: &str,
+        local_path: &Path,
+        interrupt_after_bytes: Option<u64>,
+    ) -> Result<(u64, u64, bool), HubError> {
+        let (total_size, expected_blake3_hex) = blake3_file_hex(local_path)?;
+        self.seq += 1;
+        let init_frame = Frame {
+            stream_id: sid,
+            msg_type: MsgType::CkptUploadInit,
+            flags: FLAG_MAC,
+            seq: self.seq,
+            payload: encode_cbor(&CkptUploadInitReq {
+                run_id: run_id.to_string(),
+                branch: branch.to_string(),
+                rel_path: rel_path.to_string(),
+                total_size,
+                expected_blake3_hex: expected_blake3_hex.clone(),
+            })?,
+        };
+        self.send_frame(&init_frame).await?;
+
+        let ack_frame = self.read_expected(sid, MsgType::CkptUploadAck).await?;
         let ack: CkptUploadAckResp = decode_cbor(&ack_frame.payload)?;
+        if ack.resume_offset > total_size {
+            return Err(HubError::Remote {
+                code: 400,
+                message: format!(
+                    "hub returned invalid resume_offset {} > total_size {}",
+                    ack.resume_offset, total_size
+                ),
+            });
+        }
         if ack.already_committed {
             return Ok((0, total_size, true));
         }
 
         let resume_offset = ack.resume_offset;
+        if resume_offset < total_size && ack.credit_bytes == 0 {
+            return Err(HubError::Remote {
+                code: 400,
+                message: "hub granted zero initial upload credits".into(),
+            });
+        }
         self.credits.grant(sid, ack.credit_bytes);
 
         let mut f = File::open(local_path)?;
@@ -797,7 +1849,6 @@ impl HubClient {
         let mut buf = vec![0u8; DEFAULT_CHUNK_BYTES];
 
         while offset < total_size {
-            let mut want = ((total_size - offset) as usize).min(buf.len());
             if let Some(limit) = interrupt_after_bytes {
                 let rem_limit = limit.saturating_sub(sent_now) as usize;
                 if rem_limit == 0 {
@@ -807,53 +1858,74 @@ impl HubClient {
                         "simulated mid-transfer disconnect",
                     )));
                 }
+            }
+
+            while self.credits.available(sid) == 0 {
+                self.wait_for_credit(sid).await?;
+            }
+            let avail = self.credits.available(sid);
+            let mut want = ((total_size - offset) as usize)
+                .min(buf.len())
+                .min(avail.min(usize::MAX as u64) as usize);
+            if let Some(limit) = interrupt_after_bytes {
+                let rem_limit = limit.saturating_sub(sent_now) as usize;
                 want = want.min(rem_limit);
             }
+
             let n = f.read(&mut buf[..want])?;
             if n == 0 {
-                break;
+                return Err(HubError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("local file '{}' truncated during upload", local_path.display()),
+                )));
             }
+            if !self.credits.try_consume(sid, n as u64) {
+                return Err(HubError::Remote {
+                    code: 429,
+                    message: "client flow-control credit underflow".into(),
+                });
+            }
+
             self.seq += 1;
-            write_frame(
-                &mut self.stream,
-                &Frame {
-                    stream_id: sid,
-                    msg_type: MsgType::CkptChunk,
-                    flags: FLAG_MAC,
-                    seq: self.seq,
-                    payload: encode_cbor(&CkptChunkMsg {
-                        offset,
-                        data: buf[..n].to_vec(),
-                    })?,
-                },
-                Some(&self.mac_key),
-            )
-            .await?;
+            let chunk_frame = Frame {
+                stream_id: sid,
+                msg_type: MsgType::CkptChunk,
+                flags: FLAG_MAC,
+                seq: self.seq,
+                payload: encode_cbor(&CkptChunkMsg {
+                    offset,
+                    data: buf[..n].to_vec(),
+                })?,
+            };
+            self.send_frame(&chunk_frame).await?;
             offset += n as u64;
             sent_now += n as u64;
         }
 
         self.seq += 1;
-        write_frame(
-            &mut self.stream,
-            &Frame {
-                stream_id: sid,
-                msg_type: MsgType::CkptCommit,
-                flags: FLAG_MAC | FLAG_EOS,
-                seq: self.seq,
-                payload: encode_cbor(&CkptCommitReq {
-                    run_id: run_id.to_string(),
-                    branch: branch.to_string(),
-                    rel_path: rel_path.to_string(),
-                    expected_blake3_hex: expected_blake3_hex.clone(),
-                })?,
-            },
-            Some(&self.mac_key),
-        )
-        .await?;
+        let commit_frame_req = Frame {
+            stream_id: sid,
+            msg_type: MsgType::CkptCommit,
+            flags: FLAG_MAC | FLAG_EOS,
+            seq: self.seq,
+            payload: encode_cbor(&CkptCommitReq {
+                run_id: run_id.to_string(),
+                branch: branch.to_string(),
+                rel_path: rel_path.to_string(),
+                expected_blake3_hex: expected_blake3_hex.clone(),
+            })?,
+        };
+        self.send_frame(&commit_frame_req).await?;
 
-        let commit_frame = self.read_non_control().await?;
+        let commit_frame = self.read_expected(sid, MsgType::CkptCommitAck).await?;
         let commit_ack: CkptCommitAckResp = decode_cbor(&commit_frame.payload)?;
+        if commit_ack.committed_bytes != total_size {
+            return Err(HubError::Integrity {
+                path: rel_path.to_string(),
+                expected: format!("{total_size} bytes"),
+                actual: format!("{} bytes", commit_ack.committed_bytes),
+            });
+        }
         if commit_ack.verified_blake3_hex != expected_blake3_hex {
             return Err(HubError::Integrity {
                 path: rel_path.to_string(),
@@ -872,17 +1944,26 @@ impl HubClient {
         branch: &str,
         step: u64,
     ) -> Result<UploadSummary, HubError> {
+        validate_path_component("run_id", run_id)?;
+        validate_path_component("branch", branch)?;
         let m = load_manifest(ckpt_root, run_id, branch, step)?;
+        validate_path_component("data_file", &m.data_file)?;
+        if !m.is_base || !m.base_branch.is_empty() {
+            validate_path_component("base_branch", &m.base_branch)?;
+        }
+
         let mut items: Vec<(String, String, PathBuf)> = Vec::new();
 
         // Ensure anchored base checkpoint is present on hub first (O(1) self-contained restore!)
+        // Resolve the base data file from `base_manifest.data_file` (CKPT-06 lockstep contract).
         if !m.is_base {
+            let base_m = load_manifest(ckpt_root, run_id, &m.base_branch, m.base_step)?;
+            validate_path_component("data_file", &base_m.data_file)?;
             let base_bdir = branch_dir(ckpt_root, run_id, &m.base_branch);
-            let base_data = format!("step_{:08}.epckpt", m.base_step);
             items.push((
                 m.base_branch.clone(),
-                format!("steps/{base_data}"),
-                base_bdir.join("steps").join(&base_data),
+                format!("steps/{}", base_m.data_file),
+                base_bdir.join("steps").join(&base_m.data_file),
             ));
             items.push((
                 m.base_branch.clone(),
@@ -914,8 +1995,9 @@ impl HubClient {
             skipped_already_committed: 0,
         };
         for (b, rel, local) in items {
-            let (sent, resumed, skipped) =
-                self.upload_file_resumable(run_id, &b, &rel, &local, None).await?;
+            let (sent, resumed, skipped) = self
+                .upload_file_resumable(run_id, &b, &rel, &local, None)
+                .await?;
             if skipped {
                 summary.skipped_already_committed += 1;
             } else {
@@ -934,66 +2016,138 @@ impl HubClient {
         rel_path: &str,
         dest: &Path,
     ) -> Result<bool, HubError> {
+        validate_path_component("run_id", run_id)?;
+        validate_path_component("branch", branch)?;
+        validate_rel_path("rel_path", rel_path)?;
+
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
         }
-        let tmp = dest.with_extension("dl.tmp");
+        let tmp = unique_temp_path(dest, "dl");
+        let mut tmp_guard = TempFileGuard::new(tmp.clone());
         let mut out: Option<File> = None;
         let mut offset = 0u64;
+        let mut expected_total: Option<u64> = None;
+        let mut expected_blake3: Option<String> = None;
         let sid = self.alloc_stream_id();
 
-        let exp = loop {
+        let (exp_total, exp_hex) = loop {
             self.seq += 1;
-            write_frame(
-                &mut self.stream,
-                &Frame {
-                    stream_id: sid,
-                    msg_type: MsgType::CkptDownloadReq,
-                    flags: FLAG_MAC,
-                    seq: self.seq,
-                    payload: encode_cbor(&CkptDownloadReq {
-                        run_id: run_id.to_string(),
-                        branch: branch.to_string(),
-                        rel_path: rel_path.to_string(),
-                        offset,
-                        length: DEFAULT_CHUNK_BYTES as u32,
-                    })?,
-                },
-                Some(&self.mac_key),
-            )
-            .await?;
-            let f = self.read_non_control().await?;
+            let dl_frame = Frame {
+                stream_id: sid,
+                msg_type: MsgType::CkptDownloadReq,
+                flags: FLAG_MAC,
+                seq: self.seq,
+                payload: encode_cbor(&CkptDownloadReq {
+                    run_id: run_id.to_string(),
+                    branch: branch.to_string(),
+                    rel_path: rel_path.to_string(),
+                    offset,
+                    length: DEFAULT_CHUNK_BYTES as u32,
+                })?,
+            };
+            self.send_frame(&dl_frame).await?;
+            let f = self.read_expected(sid, MsgType::CkptDownloadResp).await?;
             let resp: CkptDownloadResp = decode_cbor(&f.payload)?;
             if !resp.exists {
-                return Ok(false);
+                if offset == 0 {
+                    tmp_guard.disarm();
+                    return Ok(false);
+                }
+                return Err(HubError::Remote {
+                    code: 404,
+                    message: format!("file '{rel_path}' vanished mid-download"),
+                });
             }
+            if resp.offset != offset {
+                return Err(HubError::Integrity {
+                    path: rel_path.to_string(),
+                    expected: format!("offset {offset}"),
+                    actual: format!("offset {}", resp.offset),
+                });
+            }
+            match expected_total {
+                None => expected_total = Some(resp.total_size),
+                Some(prev) if prev != resp.total_size => {
+                    return Err(HubError::Integrity {
+                        path: rel_path.to_string(),
+                        expected: format!("total_size {prev}"),
+                        actual: format!("total_size {}", resp.total_size),
+                    });
+                }
+                _ => {}
+            }
+            match &expected_blake3 {
+                None => expected_blake3 = Some(resp.blake3_hex.clone()),
+                Some(prev) if prev != &resp.blake3_hex => {
+                    return Err(HubError::Integrity {
+                        path: rel_path.to_string(),
+                        expected: prev.clone(),
+                        actual: resp.blake3_hex,
+                    });
+                }
+                _ => {}
+            }
+
             if out.is_none() {
-                out = Some(File::create(&tmp)?);
+                out = Some(
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)?,
+                );
             }
             if !resp.data.is_empty() {
+                let next_offset = offset
+                    .checked_add(resp.data.len() as u64)
+                    .ok_or_else(|| HubError::Integrity {
+                        path: rel_path.to_string(),
+                        expected: format!("<= {}", resp.total_size),
+                        actual: "offset overflow".into(),
+                    })?;
+                if next_offset > resp.total_size {
+                    return Err(HubError::Integrity {
+                        path: rel_path.to_string(),
+                        expected: format!("<= {} bytes", resp.total_size),
+                        actual: format!("{next_offset} bytes"),
+                    });
+                }
                 out.as_mut().unwrap().write_all(&resp.data)?;
-                offset += resp.data.len() as u64;
+                offset = next_offset;
             }
-            if offset >= resp.total_size || resp.data.is_empty() {
-                break resp.blake3_hex;
+            if offset == resp.total_size {
+                break (resp.total_size, resp.blake3_hex);
+            }
+            if resp.data.is_empty() {
+                return Err(HubError::Integrity {
+                    path: rel_path.to_string(),
+                    expected: format!("{} bytes", resp.total_size),
+                    actual: format!("{offset} bytes (premature empty chunk)"),
+                });
             }
         };
+
         if let Some(f) = out {
             f.sync_all()?;
+            drop(f);
         }
-        let (_, actual) = blake3_file_hex(&tmp)?;
-        if actual != exp {
-            let _ = fs::remove_file(&tmp);
+        let (actual_len, actual_hex) = blake3_file_hex(&tmp)?;
+        if actual_len != exp_total {
             return Err(HubError::Integrity {
                 path: rel_path.to_string(),
-                expected: exp,
-                actual,
+                expected: format!("{exp_total} bytes"),
+                actual: format!("{actual_len} bytes"),
             });
         }
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
+        if actual_hex != exp_hex {
+            return Err(HubError::Integrity {
+                path: rel_path.to_string(),
+                expected: exp_hex,
+                actual: actual_hex,
+            });
         }
-        fs::rename(&tmp, dest)?;
+        atomic_replace(&tmp, dest)?;
+        tmp_guard.disarm();
         Ok(true)
     }
 
@@ -1006,32 +2160,99 @@ impl HubClient {
         branch: &str,
         step: u64,
     ) -> Result<(), HubError> {
+        validate_path_component("run_id", run_id)?;
+        validate_path_component("branch", branch)?;
+
         let bdir = branch_dir(local_ckpt_root, run_id, branch);
+        let steps_dir = bdir.join("steps");
+        fs::create_dir_all(&steps_dir)?;
+
+        // 1. Download step manifest into a temp file first; only commit AFTER all data files succeed.
         let m_rel = format!("steps/step_{step:08}.manifest.cbor");
         let m_dest = manifest_path(&bdir, step);
-        if !self.download_rel_file(run_id, branch, &m_rel, &m_dest).await? {
+        let m_tmp = unique_temp_path(&m_dest, "manifest");
+        let mut m_guard = TempFileGuard::new(m_tmp.clone());
+
+        if !self.download_rel_file(run_id, branch, &m_rel, &m_tmp).await? {
             return Err(HubError::Remote {
                 code: 404,
                 message: format!("manifest {run_id}@{branch}:{step} not found on hub"),
             });
         }
-        let m = load_manifest(local_ckpt_root, run_id, branch, step)?;
+
+        let m_bytes = fs::read(&m_tmp)?;
+        let m: CheckpointManifest = decode_cbor(&m_bytes)?;
+        validate_path_component("data_file", &m.data_file)?;
+        if !m.is_base || !m.base_branch.is_empty() {
+            validate_path_component("base_branch", &m.base_branch)?;
+        }
+
+        // 2. For delta checkpoints, download and verify base manifest + base `data_file` (CKPT-06 lockstep).
         if !m.is_base {
             let base_bdir = branch_dir(local_ckpt_root, run_id, &m.base_branch);
+            fs::create_dir_all(base_bdir.join("steps"))?;
             let bm_rel = format!("steps/step_{:08}.manifest.cbor", m.base_step);
-            let base_data = format!("step_{:08}.epckpt", m.base_step);
-            let bd_rel = format!("steps/{base_data}");
-            self.download_rel_file(run_id, &m.base_branch, &bm_rel, &manifest_path(&base_bdir, m.base_step))
-                .await?;
-            self.download_rel_file(run_id, &m.base_branch, &bd_rel, &base_bdir.join("steps").join(&base_data))
-                .await?;
+            let bm_dest = manifest_path(&base_bdir, m.base_step);
+            let bm_tmp = unique_temp_path(&bm_dest, "bmanifest");
+            let mut bm_guard = TempFileGuard::new(bm_tmp.clone());
+
+            if !self
+                .download_rel_file(run_id, &m.base_branch, &bm_rel, &bm_tmp)
+                .await?
+            {
+                return Err(HubError::Remote {
+                    code: 404,
+                    message: format!(
+                        "base manifest {run_id}@{}:{} not found on hub",
+                        m.base_branch, m.base_step
+                    ),
+                });
+            }
+
+            let bm_bytes = fs::read(&bm_tmp)?;
+            let base_m: CheckpointManifest = decode_cbor(&bm_bytes)?;
+            validate_path_component("data_file", &base_m.data_file)?;
+
+            let bd_rel = format!("steps/{}", base_m.data_file);
+            let bd_dest = base_bdir.join("steps").join(&base_m.data_file);
+            if !self
+                .download_rel_file(run_id, &m.base_branch, &bd_rel, &bd_dest)
+                .await?
+            {
+                return Err(HubError::Remote {
+                    code: 404,
+                    message: format!(
+                        "base data file '{}' for {run_id}@{}:{} not found on hub",
+                        bd_rel, m.base_branch, m.base_step
+                    ),
+                });
+            }
+
+            atomic_replace(&bm_tmp, &bm_dest)?;
+            bm_guard.disarm();
         }
+
+        // 3. Download step data file.
         let d_rel = format!("steps/{}", m.data_file);
-        self.download_rel_file(run_id, branch, &d_rel, &bdir.join("steps").join(&m.data_file))
-            .await?;
-        let _ = self
+        let d_dest = steps_dir.join(&m.data_file);
+        if !self.download_rel_file(run_id, branch, &d_rel, &d_dest).await? {
+            return Err(HubError::Remote {
+                code: 404,
+                message: format!(
+                    "checkpoint data file '{}' for {run_id}@{branch}:{step} not found on hub",
+                    d_rel
+                ),
+            });
+        }
+
+        // 4. Download optional run.epwal: propagate real errors, only treat Ok(false) as absent.
+        let _wal_present = self
             .download_rel_file(run_id, branch, "run.epwal", &bdir.join("run.epwal"))
-            .await;
+            .await?;
+
+        // 5. All referenced files verified and committed — now atomically publish step manifest!
+        atomic_replace(&m_tmp, &m_dest)?;
+        m_guard.disarm();
         Ok(())
     }
 }

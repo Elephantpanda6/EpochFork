@@ -1,28 +1,101 @@
+#![allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
+
 mod dlpack;
 
 use dlpack::PyDlpackBuffer;
 use epochfork_ckpt::{
     list_committed_steps, load_manifest, restore_checkpoint, AsyncCheckpointer, CkptConfig,
-    TensorDtype, TensorInput, TensorSource,
+    CkptError, RestoredCheckpoint, TensorDtype, TensorInput, TensorSource,
 };
 use epochfork_core::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
-    delta_encode_fp32, StreamCursor,
+    delta_encode_fp32, validate_path_component, StreamCursor,
 };
-use epochfork_cuda::{CudaContextHandle, CudaStream, EpochForkGpuKernels};
+use epochfork_cuda::{CudaContextHandle, CudaError, CudaStream, EpochForkGpuKernels};
 use epochfork_lineage::{
     branch_run, export_blame_bundle, load_blame_bundle, load_branch_spec, read_wal, wal_path,
-    LineageWalWriter, SpikeWatchdog, StepLineageRecord, GENESIS_HASH,
+    BranchSpec, LineageWalWriter, SpikeWatchdog, StepLineageRecord, GENESIS_HASH,
 };
 use epochfork_net::{start_hub, HubClient, HubConfig, LocalLruCache, RunningHub};
 use epochfork_pack::{DeviceMode, ElasticDataLoader, LoaderConfig, PackedBatch};
 use epochfork_store::{DatasetStore, DocMeta, IngestOptions};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+
+fn validate_component(label: &'static str, value: &str) -> PyResult<()> {
+    validate_path_component(label, value)
+        .map(|_| ())
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn ckpt_err_to_py(e: CkptError) -> PyErr {
+    match e {
+        CkptError::PathSafety(_) | CkptError::InvalidTensor(_, _) => {
+            PyValueError::new_err(e.to_string())
+        }
+        other => PyRuntimeError::new_err(other.to_string()),
+    }
+}
+
+fn cuda_err_to_py(e: CudaError) -> PyErr {
+    match e {
+        CudaError::InvalidArg(_) | CudaError::InvalidDevice(_, _) | CudaError::ZeroSize => {
+            PyValueError::new_err(e.to_string())
+        }
+        other => PyRuntimeError::new_err(other.to_string()),
+    }
+}
+
+fn validate_gpu_ptr(name: &'static str, ptr: u64, align: u64) -> PyResult<()> {
+    if ptr == 0 {
+        return Err(PyValueError::new_err(format!(
+            "{name} device pointer must be non-null"
+        )));
+    }
+    if align > 1 && (ptr % align) != 0 {
+        return Err(PyValueError::new_err(format!(
+            "{name} device pointer {ptr:#x} is not {align}-byte aligned"
+        )));
+    }
+    Ok(())
+}
+
+/// Panic-safe RAII guard that releases the Python GIL in `Drop` hooks only if Python is
+/// initialized and the current OS thread holds the GIL.
+struct GilReleaseGuard {
+    tstate: *mut ffi::PyThreadState,
+}
+
+impl GilReleaseGuard {
+    fn acquire_if_held() -> Self {
+        // SAFETY: Only invokes `PyEval_SaveThread` when the interpreter is initialized and
+        // this thread holds the GIL.
+        let tstate = unsafe {
+            if ffi::Py_IsInitialized() != 0 && ffi::PyGILState_Check() != 0 {
+                ffi::PyEval_SaveThread()
+            } else {
+                std::ptr::null_mut()
+            }
+        };
+        Self { tstate }
+    }
+}
+
+impl Drop for GilReleaseGuard {
+    fn drop(&mut self) {
+        if !self.tstate.is_null() {
+            // SAFETY: `self.tstate` was obtained from `PyEval_SaveThread` on this exact thread.
+            unsafe {
+                ffi::PyEval_RestoreThread(self.tstate);
+            }
+        }
+    }
+}
 
 #[pyclass(name = "Batch")]
 pub struct PyBatch {
@@ -84,6 +157,7 @@ impl PyDatasetStore {
     }
 
     #[pyo3(signature = (view_name, docs, domains=None, qualities=None, dedup_minhash=true, contamination_docs=None, shard_max_docs=100000))]
+    #[allow(clippy::too_many_arguments)]
     pub fn ingest_tokens<'py>(
         &self,
         py: Python<'py>,
@@ -95,6 +169,32 @@ impl PyDatasetStore {
         contamination_docs: Option<Vec<Vec<u32>>>,
         shard_max_docs: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(ref doms) = domains {
+            if doms.len() != docs.len() {
+                return Err(PyValueError::new_err(format!(
+                    "domains length ({}) != docs length ({})",
+                    doms.len(),
+                    docs.len()
+                )));
+            }
+        }
+        if let Some(ref quals) = qualities {
+            if quals.len() != docs.len() {
+                return Err(PyValueError::new_err(format!(
+                    "qualities length ({}) != docs length ({})",
+                    quals.len(),
+                    docs.len()
+                )));
+            }
+            for (idx, &q) in quals.iter().enumerate() {
+                if !q.is_finite() {
+                    return Err(PyValueError::new_err(format!(
+                        "qualities[{idx}] is not finite ({q})"
+                    )));
+                }
+            }
+        }
+
         let mut contam = HashSet::new();
         if let Some(cdocs) = contamination_docs {
             for cd in cdocs {
@@ -341,10 +441,19 @@ impl PyNativeDataLoader {
 
 #[pyclass(name = "NativeCheckpointer")]
 pub struct PyNativeCheckpointer {
-    inner: AsyncCheckpointer,
+    inner: Option<AsyncCheckpointer>,
     root_dir: String,
     run_id: String,
     branch: String,
+}
+
+impl Drop for PyNativeCheckpointer {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _gil = GilReleaseGuard::acquire_if_held();
+            drop(inner);
+        }
+    }
 }
 
 #[pymethods]
@@ -359,14 +468,15 @@ impl PyNativeCheckpointer {
         zstd_level: i32,
         pinned_tile_mb: usize,
     ) -> PyResult<Self> {
+        validate_component("run_id", run_id)?;
+        validate_component("branch", branch)?;
         let mut cfg = CkptConfig::new(root_dir, run_id, branch);
         cfg.base_interval = base_interval;
         cfg.zstd_level = zstd_level;
         cfg.pinned_tile_mb = pinned_tile_mb;
-        let inner = AsyncCheckpointer::open(cfg)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner = AsyncCheckpointer::open(cfg).map_err(ckpt_err_to_py)?;
         Ok(Self {
-            inner,
+            inner: Some(inner),
             root_dir: root_dir.to_string(),
             run_id: run_id.to_string(),
             branch: branch.to_string(),
@@ -376,9 +486,10 @@ impl PyNativeCheckpointer {
     /// Accepts list of tuples:
     /// `(name: str, shape: list[int], dtype: str, is_cuda: bool, device_ord: int, data_ptr: int, byte_len: int, host_bytes: Optional[bytes])`
     #[pyo3(signature = (step, tensor_specs, cursor_bytes=None, rng_blob=None, metadata_json="{}", force_base=false))]
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn save_async(
         &mut self,
+        py: Python<'_>,
         step: u64,
         tensor_specs: Vec<(String, Vec<usize>, String, bool, i32, u64, usize, Option<Vec<u8>>)>,
         cursor_bytes: Option<&[u8]>,
@@ -400,11 +511,24 @@ impl PyNativeCheckpointer {
                 PyValueError::new_err(format!("unsupported dtype '{dtype_s}' for '{name}'"))
             })?;
             let source = if is_cuda {
-                TensorSource::CudaPtr {
-                    device_ordinal: dev_ord,
-                    ptr,
-                    byte_len,
+                let byte_len_u64 = u64::try_from(byte_len).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "byte_len overflows u64 for CUDA tensor '{name}'"
+                    ))
+                })?;
+                if byte_len > 0 && ptr == 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "null CUDA device pointer for non-empty tensor '{name}' (byte_len={byte_len})"
+                    )));
                 }
+                if ptr.checked_add(byte_len_u64).is_none() {
+                    return Err(PyValueError::new_err(format!(
+                        "CUDA device pointer {ptr:#x} + byte_len {byte_len} overflows u64 for tensor '{name}'"
+                    )));
+                }
+                // SAFETY: Caller guarantees `ptr` is a valid CUDA device pointer on `dev_ord`
+                // covering `byte_len` readable bytes that remain alive until Stage 1 D2H completes.
+                unsafe { TensorSource::from_raw_cuda_ptr(dev_ord, ptr, byte_len) }
             } else {
                 let bytes = host_opt.ok_or_else(|| {
                     PyValueError::new_err(format!("missing host_bytes for CPU tensor '{name}'"))
@@ -419,22 +543,25 @@ impl PyNativeCheckpointer {
             });
         }
 
-        self.inner
-            .save_async(
-                step,
-                inputs,
-                cursor,
-                rng_blob,
-                metadata_json.to_string(),
-                force_base,
-            )
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("checkpointer is closed"))?;
+        let meta_owned = metadata_json.to_string();
+        py.allow_threads(|| {
+            inner.save_async(step, inputs, cursor, rng_blob, meta_owned, force_base)
+        })
+        .map_err(ckpt_err_to_py)
     }
 
     pub fn flush<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let inner = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("checkpointer is closed"))?;
         let man = py
-            .allow_threads(|| self.inner.flush())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .allow_threads(|| inner.flush())
+            .map_err(ckpt_err_to_py)?;
         match man {
             Some(m) => Ok(Some(manifest_to_pydict(py, &m)?)),
             None => Ok(None),
@@ -442,10 +569,13 @@ impl PyNativeCheckpointer {
     }
 
     #[pyo3(signature = (branch=None))]
-    pub fn list_steps(&self, branch: Option<&str>) -> PyResult<Vec<u64>> {
+    pub fn list_steps(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<u64>> {
         let b = branch.unwrap_or(&self.branch);
-        list_committed_steps(Path::new(&self.root_dir), &self.run_id, b)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        validate_component("branch", b)?;
+        let root_dir = self.root_dir.as_str();
+        let run_id = self.run_id.as_str();
+        py.allow_threads(|| list_committed_steps(Path::new(root_dir), run_id, b))
+            .map_err(ckpt_err_to_py)
     }
 
     #[pyo3(signature = (step, branch=None))]
@@ -456,8 +586,12 @@ impl PyNativeCheckpointer {
         branch: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let b = branch.unwrap_or(&self.branch);
-        let m = load_manifest(Path::new(&self.root_dir), &self.run_id, b, step)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        validate_component("branch", b)?;
+        let root_dir = self.root_dir.as_str();
+        let run_id = self.run_id.as_str();
+        let m = py
+            .allow_threads(|| load_manifest(Path::new(root_dir), run_id, b, step))
+            .map_err(ckpt_err_to_py)?;
         manifest_to_pydict(py, &m)
     }
 
@@ -469,38 +603,76 @@ impl PyNativeCheckpointer {
         branch: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let b = branch.unwrap_or(&self.branch);
+        validate_component("branch", b)?;
+        let root_dir = self.root_dir.as_str();
+        let run_id = self.run_id.as_str();
         let restored = py
-            .allow_threads(|| restore_checkpoint(Path::new(&self.root_dir), &self.run_id, b, step))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-        let out = PyDict::new(py);
-        out.set_item("manifest", manifest_to_pydict(py, &restored.manifest)?)?;
-        if let Some(ref cur) = restored.manifest.cursor {
-            let cb = cur
-                .to_cbor()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            out.set_item("cursor_bytes", PyBytes::new(py, &cb))?;
-        } else {
-            out.set_item("cursor_bytes", py.None())?;
-        }
-        if let Some(ref rng) = restored.rng_blob {
-            out.set_item("rng_blob", PyBytes::new(py, rng))?;
-        } else {
-            out.set_item("rng_blob", py.None())?;
-        }
-
-        let tlist = PyList::empty(py);
-        for t in restored.tensors {
-            let td = PyDict::new(py);
-            td.set_item("name", t.name)?;
-            td.set_item("shape", t.shape)?;
-            td.set_item("dtype", t.dtype.as_str())?;
-            td.set_item("bytes", PyBytes::new(py, &t.bytes))?;
-            tlist.append(td)?;
-        }
-        out.set_item("tensors", tlist)?;
-        Ok(out)
+            .allow_threads(|| restore_checkpoint(Path::new(root_dir), run_id, b, step))
+            .map_err(ckpt_err_to_py)?;
+        restored_checkpoint_to_pydict(py, restored)
     }
+}
+
+fn restored_checkpoint_to_pydict<'py>(
+    py: Python<'py>,
+    restored: RestoredCheckpoint,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("manifest", manifest_to_pydict(py, &restored.manifest)?)?;
+    if let Some(ref cur) = restored.manifest.cursor {
+        let cb = cur
+            .to_cbor()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        out.set_item("cursor_bytes", PyBytes::new(py, &cb))?;
+    } else {
+        out.set_item("cursor_bytes", py.None())?;
+    }
+    if let Some(ref rng) = restored.rng_blob {
+        out.set_item("rng_blob", PyBytes::new(py, rng))?;
+    } else {
+        out.set_item("rng_blob", py.None())?;
+    }
+
+    let tlist = PyList::empty(py);
+    for t in restored.tensors {
+        let td = PyDict::new(py);
+        td.set_item("name", t.name)?;
+        td.set_item("shape", t.shape)?;
+        td.set_item("dtype", t.dtype.as_str())?;
+        td.set_item("bytes", PyBytes::new(py, &t.bytes))?;
+        tlist.append(td)?;
+    }
+    out.set_item("tensors", tlist)?;
+    Ok(out)
+}
+
+#[pyfunction]
+fn restore_checkpoint_readonly<'py>(
+    py: Python<'py>,
+    ckpt_root: &str,
+    run_id: &str,
+    branch: &str,
+    step: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    validate_component("run_id", run_id)?;
+    validate_component("branch", branch)?;
+    let restored = py
+        .allow_threads(|| restore_checkpoint(Path::new(ckpt_root), run_id, branch, step))
+        .map_err(ckpt_err_to_py)?;
+    restored_checkpoint_to_pydict(py, restored)
+}
+
+#[pyfunction]
+fn list_committed_steps_readonly(
+    py: Python<'_>,
+    ckpt_root: &str,
+    run_id: &str,
+    branch: &str,
+) -> PyResult<Vec<u64>> {
+    validate_component("run_id", run_id)?;
+    validate_component("branch", branch)?;
+    py.allow_threads(|| list_committed_steps(Path::new(ckpt_root), run_id, branch))
+        .map_err(ckpt_err_to_py)
 }
 
 fn manifest_to_pydict<'py>(
@@ -546,6 +718,8 @@ impl PyRunTracker {
         warmup: usize,
         window: usize,
     ) -> PyResult<Self> {
+        validate_component("run_id", run_id)?;
+        validate_component("branch", branch)?;
         let mut vh = [0u8; 32];
         if let Some(h) = view_hash_hex {
             let decoded = hex::decode(h)
@@ -582,13 +756,26 @@ impl PyRunTracker {
         ckpt_step: Option<u64>,
         micro_batch: u32,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let mut bh = [0u8; 32];
-        if let Ok(decoded) = hex::decode(batch_blake3_hex) {
-            if decoded.len() == 32 {
-                bh.copy_from_slice(&decoded);
-            }
+        let decoded = hex::decode(batch_blake3_hex)
+            .map_err(|e| PyValueError::new_err(format!("invalid batch_blake3 hex: {e}")))?;
+        if decoded.len() != 32 {
+            return Err(PyValueError::new_err(format!(
+                "batch_blake3_hex must be 32 bytes (64 hex chars), got {} bytes",
+                decoded.len()
+            )));
         }
-        let alert = self.watchdog.observe(step, loss, grad_norm, &doc_ids);
+        let mut bh = [0u8; 32];
+        bh.copy_from_slice(&decoded);
+
+        if doc_ids.len() != doc_token_counts.len() {
+            return Err(PyValueError::new_err(format!(
+                "doc_ids length ({}) != doc_token_counts length ({})",
+                doc_ids.len(),
+                doc_token_counts.len()
+            )));
+        }
+
+        let alert_doc_ids = doc_ids.clone();
         self.wal
             .append(StepLineageRecord {
                 step,
@@ -606,6 +793,8 @@ impl PyRunTracker {
                 record_hash: GENESIS_HASH,
             })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+        let alert = self.watchdog.observe(step, loss, grad_norm, &alert_doc_ids);
 
         match alert {
             Some(a) => {
@@ -630,36 +819,10 @@ impl PyRunTracker {
     }
 }
 
-#[pyfunction]
-#[pyo3(signature = (ckpt_root, store_root, run_id, from_branch, from_step, new_branch, parent_view, drop_doc_ids=vec![], min_quality=None, override_lr=None))]
-#[allow(clippy::too_many_arguments)]
-fn py_branch_run<'py>(
+fn branch_spec_to_pydict<'py>(
     py: Python<'py>,
-    ckpt_root: &str,
-    store_root: &str,
-    run_id: &str,
-    from_branch: &str,
-    from_step: u64,
-    new_branch: &str,
-    parent_view: &str,
-    drop_doc_ids: Vec<u64>,
-    min_quality: Option<f32>,
-    override_lr: Option<f64>,
+    spec: BranchSpec,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let spec = branch_run(
-        Path::new(ckpt_root),
-        Path::new(store_root),
-        run_id,
-        from_branch,
-        from_step,
-        new_branch,
-        parent_view,
-        &drop_doc_ids,
-        min_quality,
-        override_lr,
-    )
-    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
     let d = PyDict::new(py);
     d.set_item("run_id", spec.run_id)?;
     d.set_item("branch", spec.branch)?;
@@ -681,24 +844,52 @@ fn py_branch_run<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (ckpt_root, store_root, run_id, from_branch, from_step, new_branch, parent_view, drop_doc_ids=vec![], min_quality=None, override_lr=None))]
+#[allow(clippy::too_many_arguments)]
+fn py_branch_run<'py>(
+    py: Python<'py>,
+    ckpt_root: &str,
+    store_root: &str,
+    run_id: &str,
+    from_branch: &str,
+    from_step: u64,
+    new_branch: &str,
+    parent_view: &str,
+    drop_doc_ids: Vec<u64>,
+    min_quality: Option<f32>,
+    override_lr: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    validate_component("run_id", run_id)?;
+    validate_component("from_branch", from_branch)?;
+    validate_component("new_branch", new_branch)?;
+    let spec = branch_run(
+        Path::new(ckpt_root),
+        Path::new(store_root),
+        run_id,
+        from_branch,
+        from_step,
+        new_branch,
+        parent_view,
+        &drop_doc_ids,
+        min_quality,
+        override_lr,
+    )
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    branch_spec_to_pydict(py, spec)
+}
+
+#[pyfunction]
 fn py_load_branch_spec<'py>(
     py: Python<'py>,
     ckpt_root: &str,
     run_id: &str,
     branch: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    validate_component("run_id", run_id)?;
+    validate_component("branch", branch)?;
     let spec = load_branch_spec(Path::new(ckpt_root), run_id, branch)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let d = PyDict::new(py);
-    d.set_item("run_id", spec.run_id)?;
-    d.set_item("branch", spec.branch)?;
-    d.set_item("parent_branch", spec.parent_branch)?;
-    d.set_item("forked_from_step", spec.forked_from_step)?;
-    d.set_item("dataset_view_name", spec.dataset_view_name)?;
-    d.set_item("dataset_view_hash", hex::encode(spec.dataset_view_hash))?;
-    d.set_item("quarantined_doc_ids", spec.quarantined_doc_ids)?;
-    d.set_item("override_lr", spec.override_lr)?;
-    Ok(d)
+    branch_spec_to_pydict(py, spec)
 }
 
 #[pyfunction]
@@ -713,6 +904,8 @@ fn py_export_blame_bundle<'py>(
     view_name: &str,
     out_path: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    validate_component("run_id", run_id)?;
+    validate_component("branch", branch)?;
     let b = export_blame_bundle(
         Path::new(ckpt_root),
         Path::new(store_root),
@@ -741,6 +934,8 @@ fn py_wal_suspect_docs(
     after_step: u64,
     up_to_step: u64,
 ) -> PyResult<Vec<u64>> {
+    validate_component("run_id", run_id)?;
+    validate_component("branch", branch)?;
     let wal = read_wal(&wal_path(Path::new(ckpt_root), run_id, branch))
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let mut set = std::collections::BTreeSet::new();
@@ -765,6 +960,7 @@ fn blame_bundle_to_pydict<'py>(
     d.set_item("pre_ckpt_branch", &b.pre_ckpt_branch)?;
     d.set_item("pre_ckpt_step", b.pre_ckpt_step)?;
     d.set_item("ckpt_root", &b.ckpt_root)?;
+    d.set_item("store_root", b.store_root.as_deref())?;
     d.set_item("view_name", &b.view_name)?;
     d.set_item("logged_loss", b.logged_loss)?;
     d.set_item("logged_grad_norm", b.logged_grad_norm)?;
@@ -793,14 +989,18 @@ fn hw_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("avx2", feat.avx2())?;
     d.set_item("avx512", feat.avx512())?;
     match CudaContextHandle::device_count() {
-        Ok(count) if count > 0 => {
-            let ctx = CudaContextHandle::retain_primary(0)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            d.set_item("cuda_available", true)?;
-            d.set_item("cuda_device_count", count)?;
-            d.set_item("cuda_device_name", ctx.info().name.clone())?;
-            d.set_item("cuda_total_mib", ctx.info().total_mem_bytes / (1024 * 1024))?;
-        }
+        Ok(count) if count > 0 => match CudaContextHandle::device_info(0) {
+            Ok((name, total_mem_bytes)) => {
+                d.set_item("cuda_available", true)?;
+                d.set_item("cuda_device_count", count)?;
+                d.set_item("cuda_device_name", name)?;
+                d.set_item("cuda_total_mib", total_mem_bytes / (1024 * 1024))?;
+            }
+            Err(_) => {
+                d.set_item("cuda_available", false)?;
+                d.set_item("cuda_device_count", 0)?;
+            }
+        },
         _ => {
             d.set_item("cuda_available", false)?;
             d.set_item("cuda_device_count", 0)?;
@@ -933,23 +1133,27 @@ impl PyHubServer {
     #[new]
     #[pyo3(signature = (bind_addr, store_root, ckpt_root, auth_token))]
     pub fn new(
+        py: Python<'_>,
         bind_addr: &str,
         store_root: &str,
         ckpt_root: &str,
         auth_token: &str,
     ) -> PyResult<Self> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let hub = rt
-            .block_on(start_hub(
-                bind_addr,
-                HubConfig {
-                    store_root: store_root.into(),
-                    ckpt_root: ckpt_root.into(),
-                    auth_token: auth_token.to_string(),
-                },
-            ))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let bind_owned = bind_addr.to_string();
+        let cfg = HubConfig {
+            store_root: store_root.into(),
+            ckpt_root: ckpt_root.into(),
+            auth_token: auth_token.to_string(),
+        };
+        let (rt, hub) = py
+            .allow_threads(move || -> Result<(tokio::runtime::Runtime, RunningHub), String> {
+                let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let hub = rt
+                    .block_on(start_hub(&bind_owned, cfg))
+                    .map_err(|e| e.to_string())?;
+                Ok((rt, hub))
+            })
+            .map_err(PyRuntimeError::new_err)?;
         let addr = hub.addr.to_string();
         let cert_fingerprint = hub.cert_blake3_hex.clone();
         Ok(Self {
@@ -970,6 +1174,7 @@ impl PyHubServer {
 impl Drop for PyHubServer {
     fn drop(&mut self) {
         if let Some(h) = self.hub.take() {
+            let _gil = GilReleaseGuard::acquire_if_held();
             self.rt.block_on(h.shutdown());
         }
     }
@@ -984,12 +1189,24 @@ pub struct PyHubClient {
 #[pymethods]
 impl PyHubClient {
     #[new]
-    pub fn new(addr: &str, cert_fingerprint: &str, auth_token: &str) -> PyResult<Self> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let client = rt
-            .block_on(HubClient::connect(addr, cert_fingerprint, auth_token))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    pub fn new(
+        py: Python<'_>,
+        addr: &str,
+        cert_fingerprint: &str,
+        auth_token: &str,
+    ) -> PyResult<Self> {
+        let addr_owned = addr.to_string();
+        let fp_owned = cert_fingerprint.to_string();
+        let token_owned = auth_token.to_string();
+        let (rt, client) = py
+            .allow_threads(move || -> Result<(tokio::runtime::Runtime, HubClient), String> {
+                let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let client = rt
+                    .block_on(HubClient::connect(&addr_owned, &fp_owned, &token_owned))
+                    .map_err(|e| e.to_string())?;
+                Ok((rt, client))
+            })
+            .map_err(PyRuntimeError::new_err)?;
         Ok(Self { rt, client })
     }
 
@@ -1006,10 +1223,13 @@ impl PyHubClient {
         cache_root: &str,
         max_cache_mb: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let max_cache_bytes = max_cache_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| PyValueError::new_err("max_cache_mb overflows byte count"))?;
         let vm = py
             .allow_threads(|| {
-                let mut cache = LocalLruCache::open(cache_root, max_cache_mb * 1024 * 1024)
-                    .map_err(|e| epochfork_net::HubError::Io(e))?;
+                let mut cache = LocalLruCache::open(cache_root, max_cache_bytes)
+                    .map_err(epochfork_net::HubError::Io)?;
                 self.rt
                     .block_on(self.client.sync_view_to_cache(view_name, &mut cache))
             })
@@ -1031,6 +1251,8 @@ impl PyHubClient {
         branch: &str,
         step: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
+        validate_component("run_id", run_id)?;
+        validate_component("branch", branch)?;
         let s = py
             .allow_threads(|| {
                 self.rt.block_on(self.client.push_checkpoint_step(
@@ -1058,6 +1280,8 @@ impl PyHubClient {
         branch: &str,
         step: u64,
     ) -> PyResult<()> {
+        validate_component("run_id", run_id)?;
+        validate_component("branch", branch)?;
         py.allow_threads(|| {
             self.rt.block_on(self.client.pull_checkpoint_step(
                 Path::new(local_ckpt_root),
@@ -1085,97 +1309,151 @@ impl PyGpuKernels {
     #[new]
     #[pyo3(signature = (fatbin_path, device_ordinal=0))]
     pub fn new(fatbin_path: &str, device_ordinal: i32) -> PyResult<Self> {
-        let ctx = CudaContextHandle::retain_primary(device_ordinal)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let ctx = CudaContextHandle::retain_primary(device_ordinal).map_err(cuda_err_to_py)?;
         let kernels = EpochForkGpuKernels::load_from_file(Arc::clone(&ctx), fatbin_path)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let stream = ctx
-            .create_stream()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            .map_err(cuda_err_to_py)?;
+        let stream = ctx.create_stream().map_err(cuda_err_to_py)?;
         Ok(Self { kernels, stream })
     }
 
-    pub fn unpack_u16_to_i64(&self, src_ptr: u64, dst_ptr: u64, n: u64) -> PyResult<()> {
-        unsafe {
-            self.kernels
-                .unpack_u16_to_i64(&self.stream, src_ptr, dst_ptr, n)
+    pub fn unpack_u16_to_i64(
+        &self,
+        py: Python<'_>,
+        src_ptr: u64,
+        dst_ptr: u64,
+        n: u64,
+    ) -> PyResult<()> {
+        if n > 0 {
+            validate_gpu_ptr("src_ptr", src_ptr, 2)?;
+            validate_gpu_ptr("dst_ptr", dst_ptr, 8)?;
         }
-        .and_then(|_| self.stream.synchronize())
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.allow_threads(|| {
+            unsafe {
+                self.kernels
+                    .unpack_u16_to_i64(&self.stream, src_ptr, dst_ptr, n)
+            }
+            .and_then(|_| self.stream.synchronize())
+        })
+        .map_err(cuda_err_to_py)
     }
 
     pub fn build_varlen_positions(
         &self,
+        py: Python<'_>,
         cu_seqlens_ptr: u64,
         n_docs: u32,
         out_pos_ptr: u64,
         out_slots_ptr: u64,
         total_tokens: u32,
     ) -> PyResult<()> {
-        unsafe {
-            self.kernels.build_varlen_positions(
-                &self.stream,
-                cu_seqlens_ptr,
-                n_docs,
-                out_pos_ptr,
-                out_slots_ptr,
-                total_tokens,
-            )
+        if total_tokens > 0 {
+            if n_docs == 0 {
+                return Err(PyValueError::new_err(
+                    "build_varlen_positions requires n_docs > 0 when total_tokens > 0",
+                ));
+            }
+            if total_tokens > i32::MAX as u32 {
+                return Err(PyValueError::new_err(format!(
+                    "build_varlen_positions total_tokens ({total_tokens}) exceeds i32::MAX ({})",
+                    i32::MAX
+                )));
+            }
+            validate_gpu_ptr("cu_seqlens_ptr", cu_seqlens_ptr, 4)?;
+            validate_gpu_ptr("out_pos_ptr", out_pos_ptr, 8)?;
+            validate_gpu_ptr("out_slots_ptr", out_slots_ptr, 4)?;
         }
-        .and_then(|_| self.stream.synchronize())
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.allow_threads(|| {
+            unsafe {
+                self.kernels.build_varlen_positions(
+                    &self.stream,
+                    cu_seqlens_ptr,
+                    n_docs,
+                    out_pos_ptr,
+                    out_slots_ptr,
+                    total_tokens,
+                )
+            }
+            .and_then(|_| self.stream.synchronize())
+        })
+        .map_err(cuda_err_to_py)
     }
 
-    pub fn tensor_checksum_u32(&self, data_ptr: u64, n_u32: u64) -> PyResult<u64> {
-        unsafe {
+    pub fn tensor_checksum_u32(
+        &self,
+        py: Python<'_>,
+        data_ptr: u64,
+        n_u32: u64,
+    ) -> PyResult<u64> {
+        if n_u32 > 0 {
+            validate_gpu_ptr("data_ptr", data_ptr, 4)?;
+        }
+        py.allow_threads(|| unsafe {
             self.kernels
                 .tensor_checksum_u32(&self.stream, data_ptr, n_u32)
-        }
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        })
+        .map_err(cuda_err_to_py)
     }
 
     pub fn delta_encode_bf16_gpu(
         &self,
+        py: Python<'_>,
         cur_ptr: u64,
         base_ptr: u64,
         out_hi_ptr: u64,
         out_lo_ptr: u64,
         n: u64,
     ) -> PyResult<()> {
-        unsafe {
-            self.kernels.delta_encode_bf16_gpu(
-                &self.stream,
-                cur_ptr,
-                base_ptr,
-                out_hi_ptr,
-                out_lo_ptr,
-                n,
-            )
+        if n > 0 {
+            validate_gpu_ptr("cur_ptr", cur_ptr, 2)?;
+            validate_gpu_ptr("base_ptr", base_ptr, 2)?;
+            validate_gpu_ptr("out_hi_ptr", out_hi_ptr, 1)?;
+            validate_gpu_ptr("out_lo_ptr", out_lo_ptr, 1)?;
         }
-        .and_then(|_| self.stream.synchronize())
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.allow_threads(|| {
+            unsafe {
+                self.kernels.delta_encode_bf16_gpu(
+                    &self.stream,
+                    cur_ptr,
+                    base_ptr,
+                    out_hi_ptr,
+                    out_lo_ptr,
+                    n,
+                )
+            }
+            .and_then(|_| self.stream.synchronize())
+        })
+        .map_err(cuda_err_to_py)
     }
 
     pub fn delta_decode_bf16_gpu(
         &self,
+        py: Python<'_>,
         in_hi_ptr: u64,
         in_lo_ptr: u64,
         base_ptr: u64,
         out_cur_ptr: u64,
         n: u64,
     ) -> PyResult<()> {
-        unsafe {
-            self.kernels.delta_decode_bf16_gpu(
-                &self.stream,
-                in_hi_ptr,
-                in_lo_ptr,
-                base_ptr,
-                out_cur_ptr,
-                n,
-            )
+        if n > 0 {
+            validate_gpu_ptr("in_hi_ptr", in_hi_ptr, 1)?;
+            validate_gpu_ptr("in_lo_ptr", in_lo_ptr, 1)?;
+            validate_gpu_ptr("base_ptr", base_ptr, 2)?;
+            validate_gpu_ptr("out_cur_ptr", out_cur_ptr, 2)?;
         }
-        .and_then(|_| self.stream.synchronize())
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.allow_threads(|| {
+            unsafe {
+                self.kernels.delta_decode_bf16_gpu(
+                    &self.stream,
+                    in_hi_ptr,
+                    in_lo_ptr,
+                    base_ptr,
+                    out_cur_ptr,
+                    n,
+                )
+            }
+            .and_then(|_| self.stream.synchronize())
+        })
+        .map_err(cuda_err_to_py)
     }
 }
 
@@ -1201,5 +1479,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_export_blame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(py_load_blame_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(py_wal_suspect_docs, m)?)?;
+    m.add_function(wrap_pyfunction!(restore_checkpoint_readonly, m)?)?;
+    m.add_function(wrap_pyfunction!(list_committed_steps_readonly, m)?)?;
     Ok(())
 }

@@ -24,12 +24,19 @@ pub struct SpikeWatchdog {
 
 impl SpikeWatchdog {
     pub fn new(window: usize, warmup: usize, sigma: f64) -> Self {
+        let warmup = warmup.max(4);
+        let window = window.max(warmup).max(8);
+        let sigma = if sigma.is_finite() {
+            sigma.max(1.5)
+        } else {
+            4.5
+        };
         Self {
-            window: window.max(8),
-            warmup: warmup.max(4),
-            sigma: sigma.max(1.5),
-            losses: VecDeque::with_capacity(window.max(8)),
-            gnorms: VecDeque::with_capacity(window.max(8)),
+            window,
+            warmup,
+            sigma,
+            losses: VecDeque::with_capacity(window),
+            gnorms: VecDeque::with_capacity(window),
         }
     }
 

@@ -7,11 +7,19 @@ import atexit
 import io
 import json
 import math
+import os
+import re
+import shlex
 import signal
+import sys
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 from epochfork._native import (
     Batch as _NativeBatch,
@@ -24,6 +32,7 @@ from epochfork._native import (
     NativeHubServer as _NativeHubServer,
     RunTracker as _NativeRunTracker,
     hw_info,
+    list_committed_steps_readonly,
     py_branch_run as branch_run,
     py_crc32c as crc32c,
     py_delta_decode_bf16 as delta_decode_bf16,
@@ -34,6 +43,7 @@ from epochfork._native import (
     py_load_blame_bundle as load_blame_bundle,
     py_load_branch_spec as load_branch_spec,
     py_wal_suspect_docs as wal_suspect_docs,
+    restore_checkpoint_readonly,
 )
 
 __all__ = [
@@ -53,6 +63,9 @@ __all__ = [
     "load_branch_spec",
     "export_blame_bundle",
     "load_blame_bundle",
+    "wal_suspect_docs",
+    "restore_checkpoint_readonly",
+    "list_committed_steps_readonly",
     "replay_blame",
     "bisect_run",
     "HubServer",
@@ -60,16 +73,71 @@ __all__ = [
     "GpuKernels",
 ]
 
-_DTYPE_TO_STR = {
-    torch.bfloat16: "bf16",
-    torch.float32: "fp32",
-    torch.float16: "fp16",
-    torch.int64: "i64",
-    torch.int32: "i32",
-    torch.uint8: "u8",
-}
+_DTYPE_TO_STR: Optional[dict[Any, str]] = None
+_STR_TO_DTYPE: Optional[dict[str, Any]] = None
+_WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:@\\=-]+$")
 
-_STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
+
+def _require_torch():
+    """Returns the imported `torch` module or raises an actionable ImportError."""
+    global torch
+    if torch is None:
+        try:
+            import torch as _torch
+
+            torch = _torch
+        except ImportError as exc:
+            raise ImportError(
+                "PyTorch is required for this EpochFork API. "
+                "Install it with `pip install 'epochfork[torch]'` or `pip install torch>=2.2`."
+            ) from exc
+    return torch
+
+
+def _get_dtype_maps() -> tuple[dict[Any, str], dict[str, Any]]:
+    global _DTYPE_TO_STR, _STR_TO_DTYPE
+    if _DTYPE_TO_STR is None or _STR_TO_DTYPE is None:
+        torch_mod = _require_torch()
+        _DTYPE_TO_STR = {
+            torch_mod.bfloat16: "bf16",
+            torch_mod.float32: "fp32",
+            torch_mod.float16: "fp16",
+            torch_mod.int64: "i64",
+            torch_mod.int32: "i32",
+            torch_mod.uint8: "u8",
+        }
+        _STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
+    return _DTYPE_TO_STR, _STR_TO_DTYPE
+
+
+def _quote_cli_arg(arg: str) -> str:
+    if os.name != "nt":
+        return shlex.quote(arg)
+    if arg and _WIN_SAFE_ARG_RE.match(arg):
+        return arg
+    # Windows MS CRT / CreateProcess double-quote escaping, also quoting shell metacharacters.
+    out = ['"']
+    bs_count = 0
+    for ch in arg:
+        if ch == "\\":
+            bs_count += 1
+        elif ch == '"':
+            out.append("\\" * (bs_count * 2 + 1))
+            out.append('"')
+            bs_count = 0
+        else:
+            if bs_count:
+                out.append("\\" * bs_count)
+                bs_count = 0
+            out.append(ch)
+    if bs_count:
+        out.append("\\" * (bs_count * 2))
+    out.append('"')
+    return "".join(out)
+
+
+def _format_shell_cmd(args: list[str]) -> str:
+    return " ".join(_quote_cli_arg(a) for a in args)
 
 
 @dataclass
@@ -112,10 +180,11 @@ class DataLoader:
         max_epochs: int = 1,
         cursor_bytes: Optional[bytes] = None,
     ) -> None:
-        if device.startswith("cuda") and torch.cuda.is_available():
+        torch_mod = _require_torch()
+        if device.startswith("cuda") and torch_mod.cuda.is_available():
             idx = int(device.split(":")[1]) if ":" in device else 0
-            torch.cuda.init()
-            _ = torch.empty(1, device=f"cuda:{idx}")
+            torch_mod.cuda.init()
+            _ = torch_mod.empty(1, device=f"cuda:{idx}")
 
         self._native = _NativeDataLoader(
             store_root=store_root,
@@ -140,16 +209,17 @@ class DataLoader:
         return self
 
     def __next__(self) -> TorchBatch:
+        torch_mod = _require_torch()
         nb: Optional[_NativeBatch] = self._native.next_batch()
         if nb is None:
             raise StopIteration
         raw_in = nb.input_ids
         ptr = raw_in.data_ptr
         return TorchBatch(
-            input_ids=torch.from_dlpack(raw_in),
-            labels=torch.from_dlpack(nb.labels),
-            position_ids=torch.from_dlpack(nb.position_ids),
-            cu_seqlens=torch.from_dlpack(nb.cu_seqlens),
+            input_ids=torch_mod.from_dlpack(raw_in),
+            labels=torch_mod.from_dlpack(nb.labels),
+            position_ids=torch_mod.from_dlpack(nb.position_ids),
+            cu_seqlens=torch_mod.from_dlpack(nb.cu_seqlens),
             max_seqlen=nb.max_seqlen,
             batch_index=nb.batch_index,
             doc_ids=nb.doc_ids,
@@ -163,42 +233,153 @@ class DataLoader:
         )
 
 
-def _tensor_to_spec(name: str, tensor: torch.Tensor):
+def _tensor_to_spec(
+    name: str,
+    tensor: torch.Tensor,
+    raw_dtypes: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[tuple[Any, ...], torch.Tensor]:
+    """Converts a PyTorch tensor to a native tensor spec tuple alongside a keepalive tensor."""
+    torch_mod = _require_torch()
+    dtype_to_str, _ = _get_dtype_maps()
     t = tensor.detach().contiguous()
-    if t.dtype not in _DTYPE_TO_STR:
-        t = t.to(torch.float32)
-    dtype_str = _DTYPE_TO_STR[t.dtype]
-    shape = list(t.shape)
     byte_len = t.numel() * t.element_size()
+
+    if t.dtype in dtype_to_str:
+        dtype_str = dtype_to_str[t.dtype]
+        shape = list(t.shape)
+    else:
+        dtype_str = "u8"
+        shape = [byte_len]
+        if raw_dtypes is not None:
+            raw_dtypes[name] = {
+                "dtype": str(t.dtype).removeprefix("torch."),
+                "shape": list(t.shape),
+            }
+
     if t.is_cuda:
-        return (name, shape, dtype_str, True, t.device.index or 0, t.data_ptr(), byte_len, None)
-    raw = bytes(t.reshape(-1).view(torch.uint8).numpy().tobytes())
-    return (name, shape, dtype_str, False, -1, 0, byte_len, raw)
+        spec = (name, shape, dtype_str, True, t.device.index or 0, t.data_ptr(), byte_len, None)
+        return spec, t
+
+    if byte_len == 0:
+        raw = b""
+    else:
+        u8_view = (
+            torch_mod.view_as_real(t).reshape(-1).view(torch_mod.uint8)
+            if t.is_complex()
+            else t.reshape(-1).view(torch_mod.uint8)
+        )
+        raw = bytes(u8_view.numpy().tobytes())
+    spec = (name, shape, dtype_str, False, -1, 0, byte_len, raw)
+    return spec, t
 
 
-def _bytes_to_tensor(raw_bytes: bytes, shape: list[int], dtype_str: str, device: str) -> torch.Tensor:
-    dtype = _STR_TO_DTYPE[dtype_str]
-    buf = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
-    t = buf.view(dtype).reshape(shape).clone()
+def _bytes_to_tensor(
+    raw_bytes: bytes,
+    shape: list[int],
+    dtype_str: str,
+    device: str,
+    *,
+    raw_dtype_info: Optional[dict[str, Any]] = None,
+) -> torch.Tensor:
+    torch_mod = _require_torch()
+    _, str_to_dtype = _get_dtype_maps()
+
+    if raw_dtype_info is not None:
+        dtype_name = raw_dtype_info["dtype"]
+        orig_dtype = getattr(torch_mod, dtype_name, None)
+        if not isinstance(orig_dtype, torch_mod.dtype):
+            raise ValueError(f"unsupported torch dtype '{dtype_name}' in checkpoint metadata")
+        target_dtype = orig_dtype
+        target_shape = list(raw_dtype_info["shape"])
+    else:
+        target_dtype = str_to_dtype[dtype_str]
+        target_shape = shape
+
+    if len(raw_bytes) == 0:
+        return torch_mod.empty(target_shape, dtype=target_dtype, device=device)
+
+    buf = torch_mod.frombuffer(bytearray(raw_bytes), dtype=torch_mod.uint8)
+    t = buf.view(target_dtype).reshape(target_shape).clone()
     return t.to(device)
 
 
 def _capture_rng_blob() -> bytes:
-    state: dict[str, Any] = {"cpu": torch.get_rng_state()}
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state_all()
+    torch_mod = _require_torch()
+    state: dict[str, Any] = {"cpu": torch_mod.get_rng_state()}
+    if torch_mod.cuda.is_available():
+        state["cuda"] = torch_mod.cuda.get_rng_state_all()
     bio = io.BytesIO()
-    torch.save(state, bio)
+    torch_mod.save(state, bio)
     return bio.getvalue()
 
 
 def _restore_rng_blob(blob: bytes) -> None:
+    torch_mod = _require_torch()
     bio = io.BytesIO(blob)
-    state = torch.load(bio, map_location="cpu", weights_only=True)
+    state = torch_mod.load(bio, map_location="cpu", weights_only=True)
     if "cpu" in state:
-        torch.set_rng_state(state["cpu"])
-    if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch_mod.set_rng_state(state["cpu"])
+    if "cuda" in state and torch_mod.cuda.is_available():
+        cuda_states = state["cuda"]
+        n = min(len(cuda_states), torch_mod.cuda.device_count())
+        for i in range(n):
+            torch_mod.cuda.set_rng_state(cuda_states[i], device=i)
+
+
+def _apply_restored_raw(
+    raw: dict[str, Any],
+    model: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    *,
+    device: str = "cuda:0",
+    restore_rng: bool = False,
+) -> dict[str, Any]:
+    _require_torch()
+    model_sd: dict[str, torch.Tensor] = {}
+    opt_tensors: dict[str, dict[str, torch.Tensor]] = {}
+
+    meta = json.loads(raw["manifest"]["metadata_json"] or "{}")
+    raw_dtypes = meta.get("__raw_dtypes__", {})
+    opt_cpu_flags = meta.get("__optimizer__", {}).get("tensor_on_cpu", {})
+    for td in raw["tensors"]:
+        name = td["name"]
+        raw_info = raw_dtypes.get(name)
+        if name.startswith("model::"):
+            key = name[len("model::") :]
+            model_sd[key] = _bytes_to_tensor(
+                td["bytes"], td["shape"], td["dtype"], device, raw_dtype_info=raw_info
+            )
+        elif name.startswith("opt::"):
+            _, pid_s, k = name.split("::", 2)
+            target_dev = "cpu" if opt_cpu_flags.get(pid_s, {}).get(k, False) else device
+            opt_tensors.setdefault(pid_s, {})[k] = _bytes_to_tensor(
+                td["bytes"], td["shape"], td["dtype"], target_dev, raw_dtype_info=raw_info
+            )
+
+    model.load_state_dict(model_sd, strict=True)
+
+    if optimizer is not None and "__optimizer__" in meta:
+        opt_meta = meta["__optimizer__"]
+        rebuilt_state: dict[int, dict[str, Any]] = {}
+        all_pids = set(opt_meta.get("state_scalars", {}).keys()) | set(opt_tensors.keys())
+        for pid_s in all_pids:
+            entry: dict[str, Any] = dict(opt_meta.get("state_scalars", {}).get(pid_s, {}))
+            entry.update(opt_tensors.get(pid_s, {}))
+            rebuilt_state[int(pid_s)] = entry
+        optimizer.load_state_dict(
+            {"state": rebuilt_state, "param_groups": opt_meta["param_groups"]}
+        )
+
+    if restore_rng and raw["rng_blob"] is not None:
+        _restore_rng_blob(bytes(raw["rng_blob"]))
+
+    return {
+        "manifest": raw["manifest"],
+        "cursor_bytes": bytes(raw["cursor_bytes"]) if raw["cursor_bytes"] is not None else None,
+        "metadata": {
+            k: v for k, v in meta.items() if k not in ("__optimizer__", "__raw_dtypes__")
+        },
+    }
 
 
 class Checkpointer:
@@ -217,7 +398,7 @@ class Checkpointer:
         self.root_dir = root_dir
         self.run_id = run_id
         self.branch = branch
-        self._native = _NativeCheckpointer(
+        self._native: Optional[_NativeCheckpointer] = _NativeCheckpointer(
             root_dir=root_dir,
             run_id=run_id,
             branch=branch,
@@ -225,14 +406,55 @@ class Checkpointer:
             zstd_level=zstd_level,
             pinned_tile_mb=pinned_tile_mb,
         )
+        self._closed = False
         self._preempt_requested = False
-        atexit.register(self._safe_atexit_flush)
+
+        weak_self = weakref.ref(self)
+
+        def _atexit_flush() -> None:
+            obj = weak_self()
+            if obj is not None:
+                obj._safe_atexit_flush()
+
+        self._atexit_cb = _atexit_flush
+        atexit.register(self._atexit_cb)
+        self._finalizer = weakref.finalize(self, atexit.unregister, self._atexit_cb)
+
+    def _require_open(self) -> _NativeCheckpointer:
+        if self._closed or self._native is None:
+            raise RuntimeError("Checkpointer is closed")
+        return self._native
 
     def _safe_atexit_flush(self) -> None:
+        if self._closed or self._native is None:
+            return
         try:
             self._native.flush()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"epochfork.Checkpointer: atexit flush failed: {exc}",
+                file=sys.stderr,
+            )
+
+    def close(self) -> None:
+        """Flushes pending async checkpoints, unregisters atexit hooks, and releases native resources."""
+        if self._closed:
+            return
+        self._closed = True
+        atexit.unregister(self._atexit_cb)
+        self._finalizer.detach()
+        native = self._native
+        try:
+            if native is not None:
+                native.flush()
+        finally:
+            self._native = None
+
+    def __enter__(self) -> "Checkpointer":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
     def install_preemption_handler(self) -> None:
         """Installs a SIGTERM/SIGINT handler setting `preemption_requested` for clean emergency flush."""
@@ -259,15 +481,24 @@ class Checkpointer:
         force_base: bool = False,
     ) -> float:
         """Captures GPU weights + optimizer state into pinned RAM and returns GPU stall time in ms."""
-        if torch.cuda.is_available():
-            # Ensure PyTorch compute stream has finished updating weights before async D2H reads them
-            torch.cuda.current_stream().synchronize()
+        torch_mod = _require_torch()
+        native = self._require_open()
 
         specs = []
+        keepalive: list[torch.Tensor] = []
+        cuda_devices: set[Any] = set()
+        raw_dtypes: dict[str, dict[str, Any]] = {}
         meta = dict(metadata or {})
-        for name, tensor in model.state_dict().items():
-            specs.append(_tensor_to_spec(f"model::{name}", tensor))
 
+        model_sd = model.state_dict()
+        for name, tensor in model_sd.items():
+            spec, ka = _tensor_to_spec(f"model::{name}", tensor, raw_dtypes=raw_dtypes)
+            specs.append(spec)
+            keepalive.append(ka)
+            if ka.is_cuda:
+                cuda_devices.add(ka.device)
+
+        opt_sd = None
         if optimizer is not None:
             opt_sd = optimizer.state_dict()
             opt_meta: dict[str, Any] = {
@@ -280,15 +511,30 @@ class Checkpointer:
                 opt_meta["state_scalars"][pid_s] = {}
                 opt_meta["tensor_on_cpu"][pid_s] = {}
                 for k, v in pstate.items():
-                    if isinstance(v, torch.Tensor):
-                        specs.append(_tensor_to_spec(f"opt::{pid_s}::{k}", v))
+                    if isinstance(v, torch_mod.Tensor):
+                        spec, ka = _tensor_to_spec(
+                            f"opt::{pid_s}::{k}", v, raw_dtypes=raw_dtypes
+                        )
+                        specs.append(spec)
+                        keepalive.append(ka)
+                        if ka.is_cuda:
+                            cuda_devices.add(ka.device)
                         opt_meta["tensor_on_cpu"][pid_s][k] = not v.is_cuda
                     else:
                         opt_meta["state_scalars"][pid_s][k] = v
             meta["__optimizer__"] = opt_meta
 
+        if raw_dtypes:
+            meta["__raw_dtypes__"] = raw_dtypes
+
         rng_blob = _capture_rng_blob() if save_rng else None
-        stall_us = self._native.save_async(
+
+        # Synchronize EVERY CUDA device's current PyTorch compute stream AFTER constructing
+        # all specs (so any `.contiguous()` copies complete) and BEFORE native D2H reads them.
+        for dev in cuda_devices:
+            torch_mod.cuda.current_stream(dev).synchronize()
+
+        stall_us = native.save_async(
             step=step,
             tensor_specs=specs,
             cursor_bytes=cursor_bytes,
@@ -296,16 +542,18 @@ class Checkpointer:
             metadata_json=json.dumps(meta),
             force_base=force_base,
         )
+        # Keep temporary contiguous tensors and state dicts alive until native Stage 1 D2H finishes.
+        del keepalive, model_sd, opt_sd
         return stall_us / 1000.0
 
     def flush(self) -> Optional[dict[str, Any]]:
-        return self._native.flush()
+        return self._require_open().flush()
 
     def list_steps(self, branch: Optional[str] = None) -> list[int]:
-        return list(self._native.list_steps(branch=branch))
+        return list(self._require_open().list_steps(branch=branch))
 
     def inspect_step(self, step: int, branch: Optional[str] = None) -> dict[str, Any]:
-        return dict(self._native.inspect_step(step=step, branch=branch))
+        return dict(self._require_open().inspect_step(step=step, branch=branch))
 
     def restore(
         self,
@@ -318,46 +566,10 @@ class Checkpointer:
         restore_rng: bool = False,
     ) -> dict[str, Any]:
         """Restores exact bit-identical weights (verified via BLAKE3) into `model` and optional `optimizer`."""
-        raw = self._native.restore_raw(step=step, branch=branch)
-        model_sd: dict[str, torch.Tensor] = {}
-        opt_tensors: dict[str, dict[str, torch.Tensor]] = {}
-
-        meta = json.loads(raw["manifest"]["metadata_json"] or "{}")
-        opt_cpu_flags = meta.get("__optimizer__", {}).get("tensor_on_cpu", {})
-        for td in raw["tensors"]:
-            name = td["name"]
-            if name.startswith("model::"):
-                key = name[len("model::") :]
-                model_sd[key] = _bytes_to_tensor(td["bytes"], td["shape"], td["dtype"], device)
-            elif name.startswith("opt::"):
-                _, pid_s, k = name.split("::", 2)
-                target_dev = "cpu" if opt_cpu_flags.get(pid_s, {}).get(k, False) else device
-                opt_tensors.setdefault(pid_s, {})[k] = _bytes_to_tensor(
-                    td["bytes"], td["shape"], td["dtype"], target_dev
-                )
-
-        model.load_state_dict(model_sd, strict=True)
-
-        if optimizer is not None and "__optimizer__" in meta:
-            opt_meta = meta["__optimizer__"]
-            rebuilt_state: dict[int, dict[str, Any]] = {}
-            all_pids = set(opt_meta.get("state_scalars", {}).keys()) | set(opt_tensors.keys())
-            for pid_s in all_pids:
-                entry: dict[str, Any] = dict(opt_meta.get("state_scalars", {}).get(pid_s, {}))
-                entry.update(opt_tensors.get(pid_s, {}))
-                rebuilt_state[int(pid_s)] = entry
-            optimizer.load_state_dict(
-                {"state": rebuilt_state, "param_groups": opt_meta["param_groups"]}
-            )
-
-        if restore_rng and raw["rng_blob"] is not None:
-            _restore_rng_blob(bytes(raw["rng_blob"]))
-
-        return {
-            "manifest": raw["manifest"],
-            "cursor_bytes": bytes(raw["cursor_bytes"]) if raw["cursor_bytes"] is not None else None,
-            "metadata": {k: v for k, v in meta.items() if k != "__optimizer__"},
-        }
+        raw = self._require_open().restore_raw(step=step, branch=branch)
+        return _apply_restored_raw(
+            raw, model, optimizer, device=device, restore_rng=restore_rng
+        )
 
 
 class RunTracker:
@@ -420,22 +632,27 @@ def replay_blame(
     loss_fn: Optional[Callable[[torch.nn.Module, torch.Tensor, torch.Tensor], torch.Tensor]] = None,
     device: str = "cuda:0",
     ckpt_root_override: Optional[str] = None,
+    store_root_override: Optional[str] = None,
 ) -> dict[str, Any]:
     """Replays each individual document in a `spike.epbundle` against the pre-spike checkpoint
     on `device` (e.g., local RTX 4060) and ranks documents by per-doc gradient L2 norm & loss."""
+    torch_mod = _require_torch()
     bundle = load_blame_bundle(bundle_path)
     effective_ckpt_root = ckpt_root_override or bundle["ckpt_root"]
+    effective_store_root = store_root_override or bundle.get("store_root") or "<STORE_ROOT>"
     model = model_builder().to(device)
-    ckptr = Checkpointer(
+
+    raw = restore_checkpoint_readonly(
         effective_ckpt_root,
         bundle["run_id"],
-        branch=bundle["pre_ckpt_branch"],
+        bundle["pre_ckpt_branch"],
+        bundle["pre_ckpt_step"],
     )
-    ckptr.restore(bundle["pre_ckpt_step"], model, device=device)
+    _apply_restored_raw(raw, model, device=device)
     model.train()
 
     if loss_fn is None:
-        ce = torch.nn.CrossEntropyLoss(ignore_index=-100)
+        ce = torch_mod.nn.CrossEntropyLoss(ignore_index=-100)
 
         def _default_loss(m, x, y):
             logits = m(x)
@@ -448,8 +665,8 @@ def replay_blame(
         toks = doc["tokens"]
         if len(toks) < 2:
             continue
-        x = torch.tensor(toks[:-1], dtype=torch.long, device=device).unsqueeze(0)
-        y = torch.tensor(toks[1:], dtype=torch.long, device=device).unsqueeze(0)
+        x = torch_mod.tensor(toks[:-1], dtype=torch_mod.long, device=device).unsqueeze(0)
+        y = torch_mod.tensor(toks[1:], dtype=torch_mod.long, device=device).unsqueeze(0)
 
         model.zero_grad(set_to_none=True)
         loss = loss_fn(model, x, y)
@@ -488,9 +705,28 @@ def replay_blame(
     ranked.sort(key=_sort_key)
     top_doc = ranked[0]["doc_id"] if ranked else None
     cmd = (
-        f"epochfork branch --ckpt-root {bundle['ckpt_root']} --run {bundle['run_id']} "
-        f"--from-branch {bundle['pre_ckpt_branch']} --from-step {bundle['pre_ckpt_step']} "
-        f"--new-branch clean_fix --view {bundle['view_name']} --drop-docs {top_doc}"
+        _format_shell_cmd(
+            [
+                "epochfork",
+                "branch",
+                "--ckpt-root",
+                str(effective_ckpt_root),
+                "--store",
+                str(effective_store_root),
+                "--run",
+                str(bundle["run_id"]),
+                "--from-branch",
+                str(bundle["pre_ckpt_branch"]),
+                "--from-step",
+                str(bundle["pre_ckpt_step"]),
+                "--new-branch",
+                "clean_fix",
+                "--view",
+                str(bundle["view_name"]),
+                "--drop-docs",
+                str(top_doc),
+            ]
+        )
         if top_doc is not None
         else ""
     )
@@ -506,42 +742,128 @@ def replay_blame(
     }
 
 
+def _parse_bisect_verdict(verdict: Any) -> str:
+    if verdict is None:
+        return "skip"
+    if isinstance(verdict, str):
+        v = verdict.strip().lower()
+        if v in ("good", "bad", "skip"):
+            return v
+        raise ValueError(
+            f"invalid bisect verdict {verdict!r}; expected bool, 'good', 'bad', or 'skip'/None"
+        )
+    return "good" if bool(verdict) else "bad"
+
+
 def bisect_run(
     ckpt_root: str,
     run_id: str,
     branch: str,
     good_step: int,
     bad_step: int,
-    eval_fn: Callable[[int, torch.nn.Module], bool],
+    eval_fn: Callable[[int, torch.nn.Module], Any],
     model_builder: Callable[[], torch.nn.Module],
     *,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
-    """Git-style binary search across committed delta checkpoints using O(1) restore."""
-    ckptr = Checkpointer(ckpt_root, run_id, branch=branch)
-    steps = [s for s in ckptr.list_steps(branch) if good_step <= s <= bad_step]
-    if len(steps) < 2:
-        raise ValueError(f"need >= 2 committed checkpoints in [{good_step}, {bad_step}], found {steps}")
+    """Git-style binary search across committed delta checkpoints using O(1) read-only restore."""
+    _require_torch()
+    if good_step >= bad_step:
+        raise ValueError(f"good_step ({good_step}) must be < bad_step ({bad_step})")
+
+    all_steps = list_committed_steps_readonly(ckpt_root, run_id, branch)
+    window = [s for s in all_steps if good_step <= s <= bad_step]
+    if not window:
+        raise ValueError(
+            f"no committed checkpoints found in [{good_step}, {bad_step}]"
+        )
 
     model = model_builder().to(device)
-    lo, hi = 0, len(steps) - 1
+    skipped = [False] * len(window)
     tested: list[tuple[int, str]] = []
+    known_good_step = good_step
+    known_bad_step = bad_step
+    lo_idx: Optional[int] = None
+    hi_idx: Optional[int] = None
+    done = False
 
-    while hi - lo > 1:
-        mid = lo + (hi - lo) // 2
-        step = steps[mid]
-        ckptr.restore(step, model, device=device)
+    def _eval_step(step: int) -> str:
+        raw = restore_checkpoint_readonly(ckpt_root, run_id, branch, step)
+        _apply_restored_raw(raw, model, device=device)
         model.eval()
-        ok = bool(eval_fn(step, model))
-        if ok:
-            tested.append((step, "good"))
-            lo = mid
-        else:
-            tested.append((step, "bad"))
-            hi = mid
+        return _parse_bisect_verdict(eval_fn(step, model))
 
-    last_good = steps[lo]
-    first_bad = steps[hi]
+    # Left endpoint verification when window[0] > good_step.
+    if window[0] == good_step:
+        lo_idx = 0
+    elif window[0] == bad_step:
+        hi_idx = 0
+        done = True
+    else:
+        s0 = window[0]
+        v0 = _eval_step(s0)
+        tested.append((s0, v0))
+        if v0 == "bad":
+            known_bad_step = s0
+            done = True
+        elif v0 == "good":
+            known_good_step = s0
+            lo_idx = 0
+        else:
+            skipped[0] = True
+
+    # Right endpoint verification when window[-1] < bad_step.
+    last = len(window) - 1
+    if not done and last > 0:
+        if window[last] == bad_step:
+            hi_idx = last
+        else:
+            sl = window[last]
+            vl = _eval_step(sl)
+            tested.append((sl, vl))
+            if vl == "good":
+                known_good_step = sl
+                done = True
+            elif vl == "bad":
+                known_bad_step = sl
+                hi_idx = last
+            else:
+                skipped[last] = True
+
+    # LIN-01: Binary search strictly untested indices in (lo_idx, hi_idx) without
+    # ever advancing lo_idx or hi_idx on "skip".
+    while not done:
+        start = (lo_idx + 1) if lo_idx is not None else 0
+        end = hi_idx if hi_idx is not None else len(window)
+        if start >= end:
+            break
+        if lo_idx is not None and hi_idx is not None:
+            target = lo_idx + (hi_idx - lo_idx) // 2
+        elif lo_idx is not None:
+            target = lo_idx + (len(window) - lo_idx) // 2
+        elif hi_idx is not None:
+            target = hi_idx // 2
+        else:
+            target = len(window) // 2
+
+        candidates = [i for i in range(start, end) if not skipped[i]]
+        if not candidates:
+            break
+        mid = min(candidates, key=lambda i: (abs(i - target), i))
+        step = window[mid]
+        verdict = _eval_step(step)
+        tested.append((step, verdict))
+        if verdict == "good":
+            lo_idx = mid
+            known_good_step = step
+        elif verdict == "bad":
+            hi_idx = mid
+            known_bad_step = step
+        else:
+            skipped[mid] = True
+
+    last_good = known_good_step
+    first_bad = known_bad_step
     suspects = wal_suspect_docs(ckpt_root, run_id, branch, last_good, first_bad)
     return {
         "last_good_step": last_good,
@@ -602,63 +924,127 @@ class GpuKernels:
     """Multi-SM CUDA fatbin kernel dispatcher running on PyTorch's active CUDA Primary Context."""
 
     def __init__(self, fatbin_path: str, *, device_ordinal: int = 0) -> None:
-        if torch.cuda.is_available():
-            torch.cuda.init()
-            _ = torch.empty(1, device=f"cuda:{device_ordinal}")
-        self.device = torch.device(f"cuda:{device_ordinal}")
+        torch_mod = _require_torch()
+        if isinstance(device_ordinal, bool) or not isinstance(device_ordinal, int):
+            raise TypeError(f"device_ordinal must be an int, got {type(device_ordinal).__name__}")
+        if device_ordinal < 0:
+            raise ValueError(f"device_ordinal must be >= 0, got {device_ordinal}")
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.init()
+            _ = torch_mod.empty(1, device=f"cuda:{device_ordinal}")
+        self.device = torch_mod.device(f"cuda:{device_ordinal}")
         self._native = _NativeGpuKernels(fatbin_path, device_ordinal)
 
+    def _validate_cuda_tensor(
+        self,
+        name: str,
+        tensor: Any,
+        *,
+        dtype: Any = None,
+        ndim: Optional[int] = None,
+    ) -> torch.Tensor:
+        torch_mod = _require_torch()
+        if not isinstance(tensor, torch_mod.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor on {self.device}, got {tensor.device}")
+        if tensor.device != self.device:
+            raise ValueError(f"{name} must reside on {self.device}, got {tensor.device}")
+        if dtype is not None and tensor.dtype != dtype:
+            raise ValueError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+        if ndim is not None and tensor.ndim != ndim:
+            raise ValueError(f"{name} must be {ndim}D, got {tensor.ndim}D")
+        return tensor
+
     def unpack_u16_to_i64(self, src_u16: torch.Tensor) -> torch.Tensor:
-        src = src_u16.contiguous()
-        assert src.is_cuda and src.dtype == torch.uint16
-        out = torch.empty(src.shape, dtype=torch.int64, device=src.device)
-        torch.cuda.current_stream(src.device).synchronize()
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("src_u16", src_u16, dtype=torch_mod.uint16)
+        src = src_u16.detach().contiguous()
+        out = torch_mod.empty(src.shape, dtype=torch_mod.int64, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
         self._native.unpack_u16_to_i64(src.data_ptr(), out.data_ptr(), src.numel())
         return out
 
     def build_varlen_positions(
         self, cu_seqlens: torch.Tensor, total_tokens: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cu = cu_seqlens.contiguous()
-        assert cu.is_cuda and cu.dtype == torch.int32 and cu.ndim == 1 and cu.numel() >= 2
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("cu_seqlens", cu_seqlens, dtype=torch_mod.int32, ndim=1)
+        if isinstance(total_tokens, bool) or not isinstance(total_tokens, int):
+            raise TypeError(f"total_tokens must be an int, got {type(total_tokens).__name__}")
+        if total_tokens < 0 or total_tokens > 0x7FFF_FFFF:
+            raise ValueError(
+                f"total_tokens must be in [0, 0x7FFF_FFFF], got {total_tokens}"
+            )
+        cu = cu_seqlens.detach().contiguous()
+        if cu.numel() < 2:
+            raise ValueError(
+                f"cu_seqlens must contain at least 2 elements, got {cu.numel()}"
+            )
         n_docs = cu.numel() - 1
-        pos_ids = torch.empty((total_tokens,), dtype=torch.int64, device=cu.device)
-        doc_slots = torch.empty((total_tokens,), dtype=torch.int32, device=cu.device)
-        torch.cuda.current_stream(cu.device).synchronize()
+        pos_ids = torch_mod.empty((total_tokens,), dtype=torch_mod.int64, device=self.device)
+        doc_slots = torch_mod.empty((total_tokens,), dtype=torch_mod.int32, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
         self._native.build_varlen_positions(
             cu.data_ptr(), n_docs, pos_ids.data_ptr(), doc_slots.data_ptr(), total_tokens
         )
         return pos_ids, doc_slots
 
     def tensor_checksum(self, tensor: torch.Tensor) -> int:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("tensor", tensor)
         t = tensor.detach().contiguous()
-        assert t.is_cuda
         nbytes = t.numel() * t.element_size()
-        assert nbytes % 4 == 0, "tensor byte length must be a multiple of 4 for u32 GPU checksum"
-        torch.cuda.current_stream(t.device).synchronize()
+        if nbytes % 4 != 0:
+            raise ValueError(
+                f"tensor byte length ({nbytes}) must be a multiple of 4 for u32 GPU checksum"
+            )
+        if nbytes > 0 and (t.data_ptr() % 4) != 0:
+            t = t.clone()
+        torch_mod.cuda.current_stream(self.device).synchronize()
         return int(self._native.tensor_checksum_u32(t.data_ptr(), nbytes // 4))
 
     def delta_encode_bf16(
         self, cur: torch.Tensor, base: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("cur", cur, dtype=torch_mod.bfloat16)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.bfloat16)
         c = cur.detach().contiguous()
         b = base.detach().contiguous()
-        assert c.is_cuda and b.is_cuda and c.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
-        assert c.numel() == b.numel()
-        hi = torch.empty((c.numel(),), dtype=torch.uint8, device=c.device)
-        lo = torch.empty((c.numel(),), dtype=torch.uint8, device=c.device)
-        torch.cuda.current_stream(c.device).synchronize()
-        self._native.delta_encode_bf16_gpu(c.data_ptr(), b.data_ptr(), hi.data_ptr(), lo.data_ptr(), c.numel())
+        if c.numel() != b.numel():
+            raise ValueError(
+                f"cur.numel() ({c.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        hi = torch_mod.empty((c.numel(),), dtype=torch_mod.uint8, device=self.device)
+        lo = torch_mod.empty((c.numel(),), dtype=torch_mod.uint8, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_encode_bf16_gpu(
+            c.data_ptr(), b.data_ptr(), hi.data_ptr(), lo.data_ptr(), c.numel()
+        )
         return hi, lo
 
     def delta_decode_bf16(
         self, hi: torch.Tensor, lo: torch.Tensor, base: torch.Tensor
     ) -> torch.Tensor:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("hi", hi, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("lo", lo, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.bfloat16)
         h = hi.detach().contiguous()
         l = lo.detach().contiguous()
         b = base.detach().contiguous()
-        assert h.is_cuda and l.is_cuda and b.is_cuda and b.dtype == torch.bfloat16
-        out = torch.empty_like(b)
-        torch.cuda.current_stream(b.device).synchronize()
-        self._native.delta_decode_bf16_gpu(h.data_ptr(), l.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel())
+        if h.numel() != b.numel():
+            raise ValueError(
+                f"hi.numel() ({h.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        if l.numel() != b.numel():
+            raise ValueError(
+                f"lo.numel() ({l.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        out = torch_mod.empty_like(b)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_decode_bf16_gpu(
+            h.data_ptr(), l.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel()
+        )
         return out

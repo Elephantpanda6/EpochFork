@@ -1,6 +1,8 @@
 pub mod cursor;
 pub mod feistel;
 pub mod ffi;
+pub mod fs_atomic;
+pub mod path_safety;
 
 pub use cursor::StreamCursor;
 pub use feistel::FeistelPermutation;
@@ -8,6 +10,11 @@ pub use ffi::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
     delta_encode_fp32, minhash_tokens, ngram_hashes, pack_bfd, CpuFeatures, KernelError,
     FEAT_AVX2, FEAT_AVX512, FEAT_SSE42,
+};
+pub use fs_atomic::{atomic_replace, atomic_write_bytes, unique_temp_path};
+pub use path_safety::{
+    is_windows_reserved_name, validate_path_component, validate_rel_path, validate_shard_id,
+    validate_view_name, PathSafetyError,
 };
 
 #[cfg(test)]
@@ -72,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_cbor_roundtrip() {
+    fn cursor_cbor_roundtrip_and_rejects_trailing_bytes() {
         let h = *blake3::hash(b"v1").as_bytes();
         let mut c = StreamCursor::initial(h, 999);
         c.epoch = 2;
@@ -81,5 +88,90 @@ mod tests {
         let bytes = c.to_cbor().unwrap();
         let c2 = StreamCursor::from_cbor(&bytes).unwrap();
         assert_eq!(c, c2);
+
+        let mut with_ff = bytes.clone();
+        with_ff.push(0xFF);
+        assert!(StreamCursor::from_cbor(&with_ff).is_err());
+
+        let mut concatenated = bytes.clone();
+        concatenated.extend_from_slice(&bytes);
+        assert!(StreamCursor::from_cbor(&concatenated).is_err());
+    }
+
+    #[test]
+    fn pack_bfd_validates_bounds_and_u32_max_zero_docs() {
+        assert!(matches!(
+            ffi::validate_pack_bfd_bounds((u32::MAX as usize) + 1, 1024),
+            Err(KernelError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            pack_bfd(&[100, 2049], 2048),
+            Err(KernelError::InvalidArg(_))
+        ));
+        let (nb, bins) = pack_bfd(&[0, 0, 0], u32::MAX).unwrap();
+        assert_eq!(nb, 1);
+        assert_eq!(bins, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn path_safety_rejects_traversal_windows_prefixes_and_reserved_names() {
+        assert!(validate_path_component("run_id", "run_01-a.b@v2").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "a\\b",
+            "C:",
+            "D:secret",
+            "foo:ads",
+            "bad\0name",
+            "trailing.",
+            "CON",
+            "nul.txt",
+            "Com1",
+            "lpt9.cbor",
+        ] {
+            assert!(
+                validate_path_component("branch", bad).is_err(),
+                "expected invalid component for {bad:?}"
+            );
+        }
+
+        assert!(validate_shard_id("0123456789abcdef0123456789abcdef").is_ok());
+        assert!(validate_shard_id("0123456789ABCDEF0123456789ABCDEF").is_err());
+        assert!(validate_shard_id("../../outside").is_err());
+        assert!(validate_shard_id("short").is_err());
+
+        assert!(validate_rel_path("rel", "steps/step_00000000.epckpt").is_ok());
+        assert!(validate_rel_path("rel", "HEAD.cbor").is_ok());
+        for bad in ["", "/abs", "a/", "a//b", "a/../b", "a\\b", "C:file", "steps/CON"] {
+            assert!(
+                validate_rel_path("rel", bad).is_err(),
+                "expected invalid rel_path for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_bytes_replaces_without_tmp_leaks() {
+        let dir = std::env::temp_dir().join(format!("epfk_core_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.cbor");
+        atomic_write_bytes(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        atomic_write_bytes(&target, b"second-version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-version");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

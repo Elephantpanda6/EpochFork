@@ -318,25 +318,38 @@ for step, batch in enumerate(loader):
         ckptr.save_async(step, model, opt, cursor_bytes=batch.cursor_bytes, force_base=(step == 0))
         ckptr.flush()
     if step == 2:
-        with open({ready_flag!r}, 'w') as f:
+        tmp_flag = {ready_flag!r} + '.tmp'
+        with open(tmp_flag, 'w', encoding='utf-8') as f:
             json.dump({{'step': step, 'seen_docs': seen}}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_flag, {ready_flag!r})
         time.sleep(60)  # stay alive waiting for SIGKILL!
 """
         proc = subprocess.Popen([sys.executable, "-c", worker_code])
-        t0 = time.perf_counter()
-        while not os.path.exists(ready_flag):
-            if proc.poll() is not None:
-                raise RuntimeError(f"preemption worker exited early with code {proc.returncode}")
-            if time.perf_counter() - t0 > 60:
-                proc.kill()
-                raise TimeoutError("timed out waiting for worker checkpoint")
-            time.sleep(0.1)
+        try:
+            t0 = time.perf_counter()
+            while not os.path.exists(ready_flag):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"preemption worker exited early with code {proc.returncode}")
+                if time.perf_counter() - t0 > 60:
+                    raise TimeoutError("timed out waiting for worker checkpoint")
+                time.sleep(0.1)
 
-        # Deliver hard SIGKILL mid-epoch!
-        os.kill(proc.pid, signal.SIGKILL)
-        rc = proc.wait()
-        assert rc == -signal.SIGKILL, f"expected -SIGKILL, got {rc}"
-        pre_info = json.loads(open(ready_flag).read())
+            # Deliver hard SIGKILL mid-epoch!
+            os.kill(proc.pid, signal.SIGKILL)
+            rc = proc.wait()
+            assert rc == -signal.SIGKILL, f"expected -SIGKILL, got {rc}"
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+        with open(ready_flag, "r", encoding="utf-8") as f:
+            pre_info = json.load(f)
         pre_docs = pre_info["seen_docs"]
 
         # Resume in fresh process with CHANGED world_size=2, batch_size=2 (elastic!)

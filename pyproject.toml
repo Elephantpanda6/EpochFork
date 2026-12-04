@@ -12,6 +12,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+torch = [
+    "torch>=2.2",
+]
 dev = [
     "maturin>=1.7",
     "pytest>=8.0",

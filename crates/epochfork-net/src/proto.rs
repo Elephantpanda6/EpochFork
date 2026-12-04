@@ -10,6 +10,9 @@ pub const FRAME_MAGIC: [u8; 4] = *b"EFN1";
 pub const FRAME_HEADER_LEN: usize = 24;
 pub const FRAME_MAC_LEN: usize = 32;
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
+pub const MAX_PRE_AUTH_PAYLOAD_BYTES: usize = 64 * 1024; // 64 KiB pre-auth Hello cap
+pub const MAX_FRAME_SEQ: u64 = (1u64 << 48) - 1;
+const READ_PAYLOAD_STEP_BYTES: usize = 64 * 1024;
 
 pub const FLAG_MAC: u8 = 0x01;
 pub const FLAG_EOS: u8 = 0x02;
@@ -69,10 +72,19 @@ pub enum ProtoError {
     UnknownMsgType(u8),
     #[error("frame payload too large: {0} bytes (max {MAX_PAYLOAD_BYTES})")]
     PayloadTooLarge(usize),
+    #[error("frame sequence number {0} exceeds 48-bit wire limit ({MAX_FRAME_SEQ})")]
+    SeqOverflow(u64),
     #[error("frame CRC32C mismatch: expected {expected:#010x}, got {actual:#010x}")]
     CrcMismatch { expected: u32, actual: u32 },
     #[error("frame BLAKE3 keyed MAC missing or invalid")]
     MacInvalid,
+    #[error("unexpected frame: expected stream {expected_stream} ({expected_type:?}), got stream {actual_stream} ({actual_type:?})")]
+    UnexpectedFrame {
+        expected_stream: u32,
+        actual_stream: u32,
+        expected_type: MsgType,
+        actual_type: MsgType,
+    },
     #[error("CBOR serialization error: {0}")]
     Cbor(String),
 }
@@ -133,6 +145,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     frame: &Frame,
     mac_key: Option<&[u8; 32]>,
 ) -> Result<(), ProtoError> {
+    if frame.seq >= (1u64 << 48) {
+        return Err(ProtoError::SeqOverflow(frame.seq));
+    }
     if frame.payload.len() > MAX_PAYLOAD_BYTES {
         return Err(ProtoError::PayloadTooLarge(frame.payload.len()));
     }
@@ -166,6 +181,14 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     mac_key: Option<&[u8; 32]>,
 ) -> Result<Frame, ProtoError> {
+    read_frame_with_limit(reader, mac_key, MAX_PAYLOAD_BYTES).await
+}
+
+pub async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mac_key: Option<&[u8; 32]>,
+    max_payload_len: usize,
+) -> Result<Frame, ProtoError> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let magic: [u8; 4] = hdr[0..4].try_into().unwrap();
@@ -181,12 +204,34 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     seq_buf[0..6].copy_from_slice(&hdr[18..24]);
     let seq = u64::from_le_bytes(seq_buf);
 
-    if payload_len > MAX_PAYLOAD_BYTES {
+    let effective_limit = max_payload_len.min(MAX_PAYLOAD_BYTES);
+    if payload_len > effective_limit {
         return Err(ProtoError::PayloadTooLarge(payload_len));
     }
-    let mut payload = vec![0u8; payload_len];
+    // Check required MAC flag BEFORE allocating any payload buffer.
+    if mac_key.is_some() && (flags & FLAG_MAC) == 0 {
+        return Err(ProtoError::MacInvalid);
+    }
+
+    // Incrementally read payload in bounded chunks via AsyncReadExt::take so a peer sending
+    // a large declared payload_len without data cannot force eager multi-MiB allocation.
+    let mut payload = Vec::new();
     if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
+        let mut remaining = payload_len;
+        let mut scratch = vec![0u8; payload_len.min(READ_PAYLOAD_STEP_BYTES)];
+        let mut limited = (&mut *reader).take(payload_len as u64);
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = limited.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(ProtoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading frame payload",
+                )));
+            }
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
     }
 
     let actual_crc = crc32c(0, &payload);
@@ -198,9 +243,6 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 
     if let Some(key) = mac_key {
-        if (flags & FLAG_MAC) == 0 {
-            return Err(ProtoError::MacInvalid);
-        }
         let mut got_mac = [0u8; FRAME_MAC_LEN];
         reader.read_exact(&mut got_mac).await?;
         let exp_mac = compute_mac(key, &hdr, &payload);
@@ -233,7 +275,58 @@ pub fn encode_cbor<T: Serialize>(v: &T) -> Result<Vec<u8>, ProtoError> {
 }
 
 pub fn decode_cbor<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtoError> {
-    ciborium::from_reader(bytes).map_err(|e| ProtoError::Cbor(e.to_string()))
+    let mut cursor = std::io::Cursor::new(bytes);
+    let val: T = ciborium::from_reader(&mut cursor).map_err(|e| ProtoError::Cbor(e.to_string()))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(ProtoError::Cbor(format!(
+            "trailing bytes after CBOR payload ({} of {} bytes consumed)",
+            cursor.position(),
+            bytes.len()
+        )));
+    }
+    Ok(val)
+}
+
+/// Zero-dependency serde helper encoding `Vec<u8>` as CBOR byte strings (major type 2)
+/// instead of CBOR integer arrays.
+mod cbor_bytes {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a CBOR byte string")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64 * 1024));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
 }
 
 // --- RPC Message Payloads ---
@@ -266,6 +359,7 @@ pub struct ViewGetReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewGetResp {
     pub view_name: String,
+    #[serde(with = "cbor_bytes")]
     pub manifest_cbor: Vec<u8>,
     pub shard_sizes: Vec<(String, u64)>,
 }
@@ -282,6 +376,7 @@ pub struct ShardChunkResp {
     pub shard_id: String,
     pub offset: u64,
     pub total_size: u64,
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
@@ -306,6 +401,7 @@ pub struct CkptUploadAckResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CkptChunkMsg {
     pub offset: u64,
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
@@ -338,6 +434,7 @@ pub struct CkptDownloadResp {
     pub offset: u64,
     pub total_size: u64,
     pub blake3_hex: String,
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
