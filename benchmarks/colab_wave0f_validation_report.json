@@ -1,0 +1,56 @@
+{
+  "gpu_vram_free_before_gb": 15.53,
+  "gpu_vram_free_after_gb": 15.42,
+  "test1_hw_fatbin": {
+    "hw": {
+      "cpu_tier": "x86_64_v4 (AVX-512)",
+      "sse42": true,
+      "avx2": true,
+      "avx512": true,
+      "cuda_available": true,
+      "cuda_device_count": 1,
+      "cuda_device_name": "Tesla T4",
+      "cuda_total_mib": 14912
+    },
+    "bf16_hi_zero_pct": 99.91,
+    "gpu_kernel_ms": 0.47
+  },
+  "test2_125m_benchmark": {
+    "params_m": 109.53,
+    "peak_vram_gb": 2.98,
+    "packing_density_pct": 98.9,
+    "train_tok_per_sec": 3474.2,
+    "torch_save_mb": 626.84,
+    "torch_save_ms": 1835.3,
+    "safetensors_weights_only_mb": 208.92,
+    "safetensors_ms": 2897.2,
+    "epochfork_raw_mb": 673.62,
+    "epochfork_base_mb": 406.03,
+    "epochfork_base_ratio": 1.66,
+    "epochfork_base_stall_ms": 972.6,
+    "epochfork_delta_mb": 315.78,
+    "epochfork_delta_ratio": 2.13,
+    "epochfork_delta_stall_ms": 1037.6,
+    "bit_exact_restore": true
+  },
+  "test3_sigkill_elastic": {
+    "sigkill_rc": -9,
+    "pre_docs": 12,
+    "post_docs": 84,
+    "total_exact_docs": 96
+  },
+  "test4_tls13_spike_blame": {
+    "spike_step": 20,
+    "pre_ckpt_step": 18,
+    "watchdog_loss": 1.2812,
+    "watchdog_median_loss": 0.3984,
+    "top_culprit_doc_id": 55,
+    "tls13_push": {
+      "files_uploaded": 7,
+      "total_bytes_sent": 492043,
+      "resumed_bytes": 0,
+      "skipped_already_committed": 0
+    },
+    "bundle_path": "/tmp/epochfork_work/g4_exports/spike_g4.epbundle"
+  }
+}

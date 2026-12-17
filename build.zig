@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .name = "epochfork_k_avx2",
         .root_module = avx2_mod,
+        .use_llvm = true,
     });
     b.installArtifact(lib_avx2);
 
@@ -57,6 +58,7 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .name = "epochfork_k_avx512",
         .root_module = avx512_mod,
+        .use_llvm = true,
     });
     b.installArtifact(lib_avx512);
 
@@ -73,12 +75,14 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .name = "epochfork_k_core",
         .root_module = core_mod,
+        .use_llvm = true,
     });
     b.installArtifact(lib_core);
 
     const unit_tests = b.addTest(.{
         .name = "epochfork-cpu-x64-tests",
         .root_module = core_mod,
+        .use_llvm = true,
     });
 
     const run_tests = b.addRunArtifact(unit_tests);

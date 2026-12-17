@@ -158,12 +158,14 @@ def test_1_hw_and_fatbin() -> dict:
 def test_2_125m_llama_benchmark() -> dict:
     print("\n=== [2/5] 125M Llama BF16 Benchmark (EpochFork vs PyTorch torch.save vs safetensors) ===")
     torch.manual_seed(1234)
+    use_bf16 = torch.cuda.is_bf16_supported()
+    model_dtype = torch.bfloat16 if use_bf16 else torch.float16
     model = MiniLlama(vocab_size=32000, dim=768, n_layers=12, n_heads=12, ffn_dim=2048).to(
-        device="cuda:0", dtype=torch.bfloat16
+        device="cuda:0", dtype=model_dtype
     )
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
-    print(f"  Model params: {n_params/1e6:.2f}M (BF16) | VRAM allocated: {torch.cuda.memory_allocated()/1e9:.2f} GB")
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=use_bf16)
+    print(f"  Model params: {n_params/1e6:.2f}M ({model_dtype}) | VRAM allocated: {torch.cuda.memory_allocated()/1e9:.2f} GB")
 
     with tempfile.TemporaryDirectory(prefix="epfk_125m_") as td:
         store_dir = os.path.join(td, "store")
@@ -242,9 +244,9 @@ def test_2_125m_llama_benchmark() -> dict:
             torch.cuda.empty_cache()
 
             model2 = MiniLlama(vocab_size=32000, dim=768, n_layers=12, n_heads=12, ffn_dim=2048).to(
-                device="cuda:0", dtype=torch.bfloat16
+                device="cuda:0", dtype=model_dtype
             )
-            opt2 = torch.optim.AdamW(model2.parameters(), lr=3e-4, fused=True)
+            opt2 = torch.optim.AdamW(model2.parameters(), lr=3e-4, fused=use_bf16)
             ckptr.restore(6, model2, opt2, device="cuda:0")
         for k, v in ref_sd.items():
             assert torch.equal(model2.state_dict()[k], v), f"restored weight mismatch on {k}"
@@ -303,9 +305,10 @@ def test_3_sigkill_preemption_and_elastic_resume() -> dict:
 
         # Spawn child GPU process, let it commit step 3 delta ckpt, then SIGKILL it mid-epoch!
         ready_flag = os.path.join(td, "ckpt_ready.json")
+        worker_dtype_expr = "torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32"
         worker_code = f"""
 import json, os, time, torch, epochfork
-model = torch.nn.Sequential(torch.nn.Embedding(2048, 64), torch.nn.Linear(64, 2048)).cuda().to(torch.bfloat16)
+model = torch.nn.Sequential(torch.nn.Embedding(2048, 64), torch.nn.Linear(64, 2048)).cuda().to({worker_dtype_expr})
 opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 loader = epochfork.DataLoader({store_dir!r}, 'preempt_v1', seq_len=128, batch_size=4, device='cuda:0', max_epochs=1)
 ckptr = epochfork.Checkpointer({ckpt_dir!r}, 'killrun', branch='main', base_interval=2)
@@ -354,7 +357,8 @@ for step, batch in enumerate(loader):
         pre_docs = pre_info["seen_docs"]
 
         # Resume in fresh process with CHANGED world_size=2, batch_size=2 (elastic!)
-        model_r = torch.nn.Sequential(torch.nn.Embedding(2048, 64), torch.nn.Linear(64, 2048)).cuda().to(torch.bfloat16)
+        toy_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
+        model_r = torch.nn.Sequential(torch.nn.Embedding(2048, 64), torch.nn.Linear(64, 2048)).cuda().to(toy_dtype)
         opt_r = torch.optim.AdamW(model_r.parameters(), lr=1e-3)
         with epochfork.Checkpointer(ckpt_dir, "killrun", branch="main") as ckptr_r:
             restored = ckptr_r.restore(2, model_r, opt_r, device="cuda:0")
@@ -398,13 +402,14 @@ def test_4_tls_hub_and_spike_bundle_for_rtx4060() -> dict:
 
     # Small model that easily replays on BOTH Colab G4 and local Windows RTX 4060!
     torch.manual_seed(7)
+    tiny_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
     def build_tiny():
         return nn.Sequential(
             nn.Embedding(512, 64),
             nn.Linear(64, 128),
             nn.GELU(),
             nn.Linear(128, 512),
-        ).to(dtype=torch.bfloat16)
+        ).to(dtype=tiny_dtype)
 
     # Create 64 unique docs (63 clean structured docs in [1..12] + 1 toxic high-entropy doc at id=55)
     docs = []

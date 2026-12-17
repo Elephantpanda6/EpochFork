@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 const DEFAULT_BLOCK_SIZE: u32 = 256;
+const MAX_GRID_BLOCKS_1D: u64 = 65_535;
 
 /// Validates that a CUDA device pointer is non-null and naturally aligned to `align` bytes.
 pub(crate) fn validate_device_ptr(
@@ -28,9 +29,9 @@ pub(crate) fn validate_device_ptr(
     Ok(())
 }
 
-/// Computes an uncapped 1D CUDA grid dimension for `n` elements and `block` threads/block,
-/// rejecting `block == 0` or any grid count exceeding `i32::MAX` (preventing `u32` wraparound
-/// truncation while preserving full coverage for prebuilt non-grid-stride fatbin kernels).
+/// Computes a grid-stride-capped 1D CUDA grid dimension for `n` elements and `block` threads/block,
+/// rejecting `block == 0` and capping at `MAX_GRID_BLOCKS_1D` (65,535) because all Wave 0F fatbin
+/// kernels use 64-bit grid-stride loops (`CUDA-07`).
 pub(crate) fn checked_grid_dim_1d(n: u64, block: u32) -> Result<u32, CudaError> {
     if block == 0 {
         return Err(CudaError::InvalidArg(
@@ -40,14 +41,7 @@ pub(crate) fn checked_grid_dim_1d(n: u64, block: u32) -> Result<u32, CudaError> 
     if n == 0 {
         return Ok(0);
     }
-    let blocks = n.div_ceil(block as u64);
-    if blocks > i32::MAX as u64 {
-        return Err(CudaError::InvalidArg(format!(
-            "CUDA 1D grid dimension {blocks} exceeds i32::MAX ({}) for n={n}",
-            i32::MAX
-        )));
-    }
-    Ok(blocks as u32)
+    Ok(n.div_ceil(block as u64).min(MAX_GRID_BLOCKS_1D) as u32)
 }
 
 /// Disarmable RAII guard that synchronizes `stream` before owned device/pinned scratch buffers drop
@@ -171,11 +165,6 @@ impl EpochForkGpuKernels {
         if total_tokens == 0 {
             return Ok(());
         }
-        if n_docs == 0 {
-            return Err(CudaError::InvalidArg(
-                "build_varlen_positions requires n_docs > 0 when total_tokens > 0".to_string(),
-            ));
-        }
         if n_docs > i32::MAX as u32 {
             return Err(CudaError::InvalidArg(format!(
                 "build_varlen_positions n_docs ({n_docs}) exceeds i32::MAX ({})",
@@ -188,7 +177,9 @@ impl EpochForkGpuKernels {
                 i32::MAX
             )));
         }
-        validate_device_ptr("cu_seqlens_dptr", cu_seqlens_dptr, 4)?;
+        if n_docs > 0 {
+            validate_device_ptr("cu_seqlens_dptr", cu_seqlens_dptr, 4)?;
+        }
         validate_device_ptr("out_pos_ids_dptr", out_pos_ids_dptr, 8)?;
         validate_device_ptr("out_doc_slots_dptr", out_doc_slots_dptr, 4)?;
         let block = DEFAULT_BLOCK_SIZE;

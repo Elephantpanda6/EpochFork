@@ -89,14 +89,19 @@ __global__ __launch_bounds__(256) void epfk_tensor_checksum_u32(
         acc ^= v;
     }
 
-    // Intra-warp reduction via shuffle (handles arbitrary blockDim.x <= 256 safely)
-    uint32_t active_mask = __activemask();
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc ^= __shfl_xor_sync(active_mask, acc, offset);
-    }
-
+    // Intra-warp reduction via __shfl_down_sync (UB-free for any blockDim.x <= 256)
     uint32_t lane = tid & 31u;
     uint32_t warp_id = tid >> 5;
+    uint32_t warp_lanes = (blockDim.x > (warp_id << 5)) ? (blockDim.x - (warp_id << 5)) : 0u;
+    if (warp_lanes > 32u) warp_lanes = 32u;
+    uint32_t active_mask = __activemask();
+    for (uint32_t offset = 16u; offset > 0u; offset >>= 1) {
+        uint64_t other = __shfl_down_sync(active_mask, acc, offset);
+        if (lane + offset < warp_lanes) {
+            acc ^= other;
+        }
+    }
+
     if (lane == 0 && warp_id < 8u) {
         sdata[warp_id] = acc;
     }

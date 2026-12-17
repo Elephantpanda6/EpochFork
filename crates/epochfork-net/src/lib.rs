@@ -1560,13 +1560,13 @@ mod tests {
         std::fs::create_dir_all(&shards_dir).unwrap();
 
         let id1 = "11111111111111111111111111111111";
-        let id2 = "22222222222222222222222222222222";
         std::fs::write(shards_dir.join(format!("{id1}.epfk")), vec![1u8; 600 * 1024]).unwrap();
         std::fs::write(shards_dir.join("stale.epfk.tmp"), b"stale").unwrap();
         std::fs::write(shards_dir.join(".hidden.tmp"), b"stale2").unwrap();
         std::fs::write(shards_dir.join("not_a_shard.epfk"), b"junk").unwrap();
         std::fs::write(shards_dir.join("notes.txt"), b"ignore").unwrap();
 
+        #[allow(unused_mut)]
         let mut cache = LocalLruCache::open(&root, 1024 * 1024).unwrap();
         assert!(!shards_dir.join("stale.epfk.tmp").exists(), "stale .epfk.tmp must be purged");
         assert!(!shards_dir.join(".hidden.tmp").exists(), "stale .tmp must be purged");
@@ -1577,6 +1577,7 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
+            let id2 = "22222222222222222222222222222222";
             let lock_file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
