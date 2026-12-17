@@ -921,3 +921,233 @@ def test_ckpt03_native_checkpointer_rejects_null_and_overflow_cuda_ptr(tmp_path)
     assert len(restored["tensors"]) == 1
     assert restored["tensors"][0]["bytes"] == b""
     assert restored["tensors"][0]["shape"] == [0, 4]
+
+
+# ---------------------------------------------------------------------------
+# Wave 0E Regressions: TE _extra_state, 0-D Tensor lr / tuple betas,
+#                      preemption handler GC/restore, DLPack v1.0, replay_blame chunking
+# ---------------------------------------------------------------------------
+
+
+def test_wave0e_non_tensor_extra_state_and_typed_optimizer_roundtrip(tmp_path):
+    class ExtraStateModule(nn.Module):
+        def __init__(self, payload: bytes):
+            super().__init__()
+            self.linear = nn.Linear(8, 8)
+            self._te_payload = payload
+
+        def forward(self, x):
+            return self.linear(x)
+
+        def get_extra_state(self):
+            return io.BytesIO(self._te_payload)
+
+        def set_extra_state(self, state):
+            assert isinstance(state, io.BytesIO)
+            self._te_payload = state.getvalue()
+
+    dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+    model = ExtraStateModule(b"fp8-amax-history-v1\x00\xff").to(dev)
+    # 0-D Tensor lr + tuple betas (capturable AdamW / LR scheduler pattern)
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=torch.tensor(2.5e-4, dtype=torch.float32),
+        betas=(0.9, 0.95),
+    )
+    x = torch.randn(2, 8, device=dev)
+    model(x).pow(2).mean().backward()
+    opt.step()
+
+    ckpt_root = str(tmp_path / "ckpts_extra")
+    with epochfork.Checkpointer(ckpt_root, "extra_run", base_interval=4) as ckptr:
+        ckptr.save_async(0, model, opt, save_rng=False, force_base=True)
+        ckptr.flush()
+
+    fresh = ExtraStateModule(b"stale").to(dev)
+    fresh_opt = torch.optim.AdamW(
+        fresh.parameters(),
+        lr=torch.tensor(1.0e-3, dtype=torch.float32),
+        betas=(0.5, 0.5),
+    )
+    with epochfork.Checkpointer(ckpt_root, "extra_run") as ckptr:
+        rep = ckptr.restore(0, fresh, fresh_opt, device=dev)
+
+    assert "__model_extra_state__" not in rep["metadata"]
+    assert "__tensor_devices__" not in rep["metadata"]
+    assert fresh._te_payload == b"fp8-amax-history-v1\x00\xff"
+    assert torch.equal(fresh.linear.weight, model.linear.weight)
+
+    pg = fresh_opt.param_groups[0]
+    assert isinstance(pg["betas"], tuple)
+    assert pg["betas"] == (0.9, 0.95)
+    assert isinstance(pg["lr"], torch.Tensor)
+    assert pg["lr"].ndim == 0
+    assert torch.isclose(pg["lr"].cpu(), torch.tensor(2.5e-4, dtype=torch.float32))
+
+
+def test_wave0e_preemption_handler_weakref_restore_and_thread_guard(tmp_path):
+    import signal
+
+    ckpt_root = str(tmp_path / "ckpts_sig")
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+    # 1. Calling from non-main thread must raise RuntimeError.
+    with epochfork.Checkpointer(ckpt_root, "sig_thread") as ckptr:
+        err_holder: list[Exception] = []
+
+        def _worker():
+            try:
+                ckptr.install_preemption_handler()
+            except Exception as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=5.0)
+        assert len(err_holder) == 1 and isinstance(err_holder[0], RuntimeError)
+
+    # 2. Installing on main thread restores original handlers on close().
+    with epochfork.Checkpointer(ckpt_root, "sig_close") as ckptr:
+        ckptr.install_preemption_handler()
+        assert signal.getsignal(signal.SIGINT) is not orig_sigint
+    assert signal.getsignal(signal.SIGINT) is orig_sigint
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+
+    # 3. Installing handler does NOT hold a strong reference preventing GC!
+    ck = epochfork.Checkpointer(ckpt_root, "sig_gc")
+    ck.install_preemption_handler()
+    w = weakref.ref(ck)
+    del ck
+    gc.collect()
+    assert w() is None, "install_preemption_handler leaked Checkpointer reference!"
+    assert signal.getsignal(signal.SIGINT) is orig_sigint
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+
+
+def test_wave0e_dlpack_v1_kwargs_and_device_validation(tmp_path):
+    store_root = str(tmp_path / "dlv1_store")
+    ds = epochfork.DatasetStore(store_root)
+    docs = [[(i * 11 + j) % 200 + 1 for j in range(32)] for i in range(8)]
+    ds.ingest_tokens("dl_v1", docs, dedup_minhash=False)
+
+    # Strict device validation
+    for bad_dev in ("meta", "mps", "xpu", "cuda:-1", "cuda:abc"):
+        with pytest.raises(ValueError):
+            epochfork.DataLoader(store_root, "dl_v1", seq_len=32, batch_size=2, device=bad_dev)
+
+    native_loader = _native.NativeDataLoader(
+        store_root, "dl_v1", seq_len=32, batch_size=2, device="cpu"
+    )
+    nb = native_loader.next_batch()
+    assert nb is not None
+    # DLPack v1.0 signature kwargs accepted cleanly
+    cap = nb.input_ids.__dlpack__(stream=None, max_version=(1, 0), dl_device=None, copy=None)
+    t = torch.from_dlpack(nb.input_ids)
+    assert tuple(t.shape) == (2, 32)
+    del cap
+    with pytest.raises(ValueError, match="copy=True"):
+        nb.input_ids.__dlpack__(copy=True)
+
+    # Verify world_size=2 defaults to DropLast (equal batch counts across ranks),
+    # while explicit end_of_epoch="allow_partial" delivers every trailing row.
+    docs_odd = [[(i * 17 + j) % 200 + 1 for j in range(30)] for i in range(9)]
+    ds.ingest_tokens("dl_odd", docs_odd, dedup_minhash=False)
+    r0_drop = list(
+        epochfork.DataLoader(
+            store_root, "dl_odd", seq_len=32, batch_size=2, device="cpu", rank=0, world_size=2
+        )
+    )
+    r1_drop = list(
+        epochfork.DataLoader(
+            store_root, "dl_odd", seq_len=32, batch_size=2, device="cpu", rank=1, world_size=2
+        )
+    )
+    assert len(r0_drop) == len(r1_drop)
+    r0_part = sum(
+        b.input_ids.shape[0]
+        for b in epochfork.DataLoader(
+            store_root,
+            "dl_odd",
+            seq_len=32,
+            batch_size=2,
+            device="cpu",
+            rank=0,
+            world_size=2,
+            end_of_epoch="allow_partial",
+        )
+    )
+    r1_part = sum(
+        b.input_ids.shape[0]
+        for b in epochfork.DataLoader(
+            store_root,
+            "dl_odd",
+            seq_len=32,
+            batch_size=2,
+            device="cpu",
+            rank=1,
+            world_size=2,
+            end_of_epoch="allow_partial",
+        )
+    )
+    assert r0_part + r1_part == 9
+
+
+def test_wave0e_replay_blame_long_doc_chunking_rng_preservation_and_default_fatbin(tmp_path):
+    store_root = str(tmp_path / "chunk_store")
+    ckpt_root = str(tmp_path / "chunk_ckpts")
+
+    # Model with strict max positional embedding of 32 tokens!
+    class BoundedPosModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tok = nn.Embedding(64, 16)
+            self.pos = nn.Embedding(32, 16)
+            self.bn = nn.BatchNorm1d(16)
+            self.head = nn.Linear(16, 64)
+
+        def forward(self, x):
+            b, t = x.shape
+            assert t <= 32, f"sequence length {t} exceeded pos embedding limit 32"
+            positions = torch.arange(t, device=x.device).unsqueeze(0).expand(b, t)
+            h = self.tok(x) + self.pos(positions)
+            h = self.bn(h.transpose(1, 2)).transpose(1, 2)
+            return self.head(h)
+
+    ds = epochfork.DatasetStore(store_root)
+    # 120-token document (> 32 max_seq_len) would crash positional embedding without chunking!
+    docs = [
+        [((t * 3 + 1) % 60) + 1 for t in range(120)],
+        [((t * 5 + 2) % 60) + 1 for t in range(24)],
+    ]
+    rep = ds.ingest_tokens("chunk_v1", docs, dedup_minhash=False)
+
+    model = BoundedPosModel()
+    with epochfork.Checkpointer(ckpt_root, "chunk_run") as ckptr:
+        ckptr.save_async(0, model, save_rng=False, force_base=True)
+        ckptr.flush()
+
+    tracker = epochfork.RunTracker(ckpt_root, "chunk_run", view_hash=rep["view_hash"])
+    tracker._native.log_step(1, [0, 1], [120, 24], "cc" * 32, 4.0, 2.0, 1e-3, 100.0, None, 0)
+    tracker.sync()
+
+    bundle_path = str(tmp_path / "chunk.epbundle")
+    epochfork.export_blame_bundle(
+        ckpt_root, store_root, "chunk_run", "main", 1, "chunk_v1", bundle_path
+    )
+
+    torch.manual_seed(98765)
+    expected_rand = torch.randn(8)
+    torch.manual_seed(98765)
+    res = epochfork.replay_blame(
+        bundle_path, BoundedPosModel, device="cpu", max_seq_len=32
+    )
+    after_rand = torch.randn(8)
+    assert torch.equal(after_rand, expected_rand), "replay_blame mutated caller CPU RNG state!"
+    assert len(res["ranked_docs"]) == 2
+    assert {d["doc_id"] for d in res["ranked_docs"]} == {0, 1}
+
+    if torch.cuda.is_available():
+        gk_default = epochfork.GpuKernels()
+        t_gpu = torch.zeros(16, dtype=torch.bfloat16, device="cuda:0")
+        assert gk_default.tensor_checksum(t_gpu) == gk_default.tensor_checksum(t_gpu)

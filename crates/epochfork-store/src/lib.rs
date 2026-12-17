@@ -877,4 +877,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wave0c_overlapping_blocks_rejected_and_minhash_frankenstein_not_dropped() {
+        let dir = temp_dir("wave0c_store");
+        let store = DatasetStore::open_or_create(&dir).unwrap();
+
+        // 1. Construct a crafted shard where two BlockEntries overlap (compression bomb pattern).
+        let sp = dir.join("overlap.epfk");
+        let docs = vec![
+            ((1..=64u32).collect::<Vec<u32>>(), DocMeta { domain_id: 0, quality_score: 1.0, source_hash: 1 }),
+            ((65..=128u32).collect::<Vec<u32>>(), DocMeta { domain_id: 0, quality_score: 1.0, source_hash: 2 }),
+        ];
+        let refs: Vec<(&[u32], DocMeta)> = docs.iter().map(|(t, m)| (t.as_slice(), m.clone())).collect();
+        let cfg = ShardWriteConfig { block_tokens: 64, ..Default::default() };
+        write_shard(&sp, &refs, &cfg).unwrap();
+        let mut bytes = std::fs::read(&sp).unwrap();
+        let flen = bytes.len();
+        let bt_off = u64::from_le_bytes(bytes[flen - 48..flen - 40].try_into().unwrap()) as usize;
+        // Copy block 0's offset into block 1 so block 1 overlaps block 0
+        let b0_off: [u8; 8] = bytes[bt_off..bt_off + 8].try_into().unwrap();
+        bytes[bt_off + 24..bt_off + 32].copy_from_slice(&b0_off);
+        std::fs::write(&sp, &bytes).unwrap();
+        assert!(matches!(ShardReader::open(&sp), Err(ShardError::Corrupt(_))));
+
+        // 2. Empty doc accounting matches total_input_docs
+        let d_mixed = vec![
+            (vec![], DocMeta { domain_id: 0, quality_score: 1.0, source_hash: 0 }),
+            ((10..30u32).collect(), DocMeta { domain_id: 0, quality_score: 1.0, source_hash: 1 }),
+        ];
+        let rep = store.ingest_tokens("acct", &d_mixed, &IngestOptions::default()).unwrap();
+        assert_eq!(rep.empty_docs_dropped, 1);
+        assert_eq!(
+            rep.kept_docs
+                + rep.exact_dups_dropped
+                + rep.near_dups_dropped
+                + rep.contaminated_dropped
+                + rep.empty_docs_dropped,
+            rep.total_input_docs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

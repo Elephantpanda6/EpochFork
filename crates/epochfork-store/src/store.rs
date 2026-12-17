@@ -155,6 +155,8 @@ pub struct IngestReport {
     pub exact_dups_dropped: u64,
     pub near_dups_dropped: u64,
     pub contaminated_dropped: u64,
+    #[serde(default)]
+    pub empty_docs_dropped: u64,
     pub total_tokens: u64,
     pub shard_ids: Vec<String>,
 }
@@ -373,17 +375,22 @@ impl DatasetStore {
         }
 
         let mut exact_seen: HashSet<[u8; 32]> = HashSet::with_capacity(docs.len());
-        // LSH banding: 16 bands × 4 rows = 64 MinHash permutations (Jaccard ~0.75+ catch)
-        let mut lsh_buckets: [HashSet<u64>; 16] = std::array::from_fn(|_| HashSet::new());
+        // LSH banding: 16 bands × 4 rows = 64 MinHash permutations with per-candidate
+        // exact MinHash Jaccard verification (>= 0.75) eliminating cross-doc Frankenstein FPs.
+        let mut lsh_buckets: [HashMap<u64, Vec<usize>>; 16] = std::array::from_fn(|_| HashMap::new());
+        let mut kept_sigs: Vec<[u64; 64]> = Vec::new();
+        let mut candidate_hits: HashMap<usize, usize> = HashMap::new();
 
         let mut kept: Vec<(&[u32], DocMeta)> = Vec::new();
         let mut exact_dups = 0u64;
         let mut near_dups = 0u64;
         let mut contaminated = 0u64;
+        let mut empty_docs = 0u64;
         let mut total_tokens = 0u64;
 
         for (toks, meta) in docs {
             if toks.is_empty() {
+                empty_docs += 1;
                 continue;
             }
             // 1. Exact content hash dedup
@@ -409,11 +416,13 @@ impl DatasetStore {
                 }
             }
 
-            // 3. MinHash LSH near-dedup via Zig kernel
+            // 3. MinHash LSH near-dedup via Zig kernel + candidate Jaccard verification (BUG-16)
             if opts.dedup_minhash && toks.len() >= opts.minhash_ngram_k as usize {
-                let sig = minhash_tokens(toks, opts.minhash_ngram_k, 64);
+                let sig_vec = minhash_tokens(toks, opts.minhash_ngram_k, 64);
+                let mut sig = [0u64; 64];
+                sig.copy_from_slice(&sig_vec[..64]);
                 let mut band_hashes = [0u64; 16];
-                let mut matched_bands = 0usize;
+                candidate_hits.clear();
                 for b in 0..16 {
                     let mut bh = Hasher::new();
                     bh.update(&[b as u8]);
@@ -423,16 +432,36 @@ impl DatasetStore {
                     let out = bh.finalize();
                     let val = u64::from_le_bytes(out.as_bytes()[0..8].try_into().unwrap());
                     band_hashes[b] = val;
-                    if lsh_buckets[b].contains(&val) {
-                        matched_bands += 1;
+                    if let Some(cands) = lsh_buckets[b].get(&val) {
+                        for &cand_idx in cands {
+                            *candidate_hits.entry(cand_idx).or_insert(0) += 1;
+                        }
                     }
                 }
-                if matched_bands >= 2 {
+                let is_near_dup = candidate_hits.iter().any(|(&cand_idx, &hits)| {
+                    if hits < 2 {
+                        return false;
+                    }
+                    let cand_sig = &kept_sigs[cand_idx];
+                    let eq_count = sig
+                        .iter()
+                        .zip(cand_sig.iter())
+                        .filter(|(a, b)| a == b)
+                        .count();
+                    // True MinHash Jaccard >= 0.75 (48 / 64 matching permutations)
+                    eq_count >= 48
+                });
+                if is_near_dup {
                     near_dups += 1;
                     continue;
                 }
+                let new_sig_idx = kept_sigs.len();
+                kept_sigs.push(sig);
                 for b in 0..16 {
-                    lsh_buckets[b].insert(band_hashes[b]);
+                    lsh_buckets[b]
+                        .entry(band_hashes[b])
+                        .or_default()
+                        .push(new_sig_idx);
                 }
             }
 
@@ -454,13 +483,18 @@ impl DatasetStore {
             let final_path = self.shard_path(&shard_id)?;
 
             if final_path.exists() {
-                let existing = ShardReader::open(&final_path)?;
-                if existing.merkle_root != merkle {
-                    return Err(StoreError::IntegrityMismatch(format!(
-                        "existing shard '{shard_id}' merkle_root does not match newly ingested shard"
-                    )));
+                let existing_healthy = match ShardReader::open(&final_path) {
+                    Ok(existing) => {
+                        existing.merkle_root == merkle && existing.verify_integrity().is_ok()
+                    }
+                    Err(_) => false,
+                };
+                if !existing_healthy {
+                    // Heal corrupted/stale existing shard with freshly verified `tmp_path` (BUG-15).
+                    atomic_replace(&tmp_path, &final_path)?;
+                    tmp_guard.disarm();
                 }
-                // `tmp_guard` remains armed and deletes `tmp_path` on scope exit.
+                // Otherwise `tmp_guard` deletes `tmp_path` on scope exit.
             } else {
                 match atomic_replace(&tmp_path, &final_path) {
                     Ok(()) => tmp_guard.disarm(),
@@ -512,6 +546,7 @@ impl DatasetStore {
             exact_dups_dropped: exact_dups,
             near_dups_dropped: near_dups,
             contaminated_dropped: contaminated,
+            empty_docs_dropped: empty_docs,
             total_tokens,
             shard_ids,
         })
@@ -551,6 +586,13 @@ impl DatasetStore {
             return Err(StoreError::IntegrityMismatch(format!(
                 "view '{view_name}' manifest has NaN min_quality"
             )));
+        }
+        for (&dom, &w) in &manifest.domain_weights {
+            if !w.is_finite() || w < 0.0 {
+                return Err(StoreError::IntegrityMismatch(format!(
+                    "view '{view_name}' manifest has invalid domain_weight[{dom}] = {w}"
+                )));
+            }
         }
         let expected_hash = manifest.compute_hash();
         if expected_hash != manifest.view_hash {
@@ -663,8 +705,20 @@ impl DatasetStore {
         let mut readers = Vec::with_capacity(manifest.shards.len());
         let mut shard_doc_prefixes = Vec::with_capacity(manifest.shards.len());
         let mut prefix = 0u64;
+        let mut expected_tok_hash: Option<[u8; 16]> = None;
         for sref in &manifest.shards {
             let reader = self.open_verified_shard(sref)?;
+            if reader.header.tokenizer_hash != [0u8; 16] {
+                if let Some(prev) = expected_tok_hash {
+                    if prev != reader.header.tokenizer_hash {
+                        return Err(StoreError::IntegrityMismatch(format!(
+                            "view '{view_name}' mixes shards with incompatible tokenizer_hash"
+                        )));
+                    }
+                } else {
+                    expected_tok_hash = Some(reader.header.tokenizer_hash);
+                }
+            }
             let next_prefix = prefix.checked_add(sref.doc_count).ok_or_else(|| {
                 StoreError::IntegrityMismatch(format!(
                     "view '{view_name}' shard doc_count prefix sum overflow"

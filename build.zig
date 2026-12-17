@@ -30,12 +30,14 @@ pub fn build(b: *std.Build) void {
     const avx512_target = b.resolveTargetQuery(avx512_query);
 
     const linux_pic: ?bool = if (host_target.result.os.tag == .linux) true else null;
+    const linux_stack_check: ?bool = if (host_target.result.os.tag == .linux) false else null;
 
     const avx2_mod = b.createModule(.{
         .root_source_file = b.path("kernels/cpu-x64/src/avx2.zig"),
         .target = avx2_target,
         .optimize = optimize,
         .pic = linux_pic,
+        .stack_check = linux_stack_check,
     });
     const lib_avx2 = b.addLibrary(.{
         .linkage = .static,
@@ -49,6 +51,7 @@ pub fn build(b: *std.Build) void {
         .target = avx512_target,
         .optimize = optimize,
         .pic = linux_pic,
+        .stack_check = linux_stack_check,
     });
     const lib_avx512 = b.addLibrary(.{
         .linkage = .static,
@@ -62,6 +65,7 @@ pub fn build(b: *std.Build) void {
         .target = base_target,
         .optimize = optimize,
         .pic = linux_pic,
+        .stack_check = linux_stack_check,
     });
     core_mod.linkLibrary(lib_avx2);
     core_mod.linkLibrary(lib_avx512);

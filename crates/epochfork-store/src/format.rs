@@ -10,7 +10,6 @@
 use crate::io::{open_shard_io, IoError, ShardIo};
 use blake3::Hasher;
 use epochfork_core::crc32c;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -59,7 +58,7 @@ pub enum ShardError {
     Codec(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardHeader {
     pub version: u32,
     pub flags: u32,
@@ -230,7 +229,20 @@ pub fn write_shard(
     }
 
     let block_tokens = cfg.block_tokens as usize;
-    let file = File::create(path)?;
+    let tmp_path = epochfork_core::unique_temp_path(path, "shard");
+    struct TmpCleanup(std::path::PathBuf, bool);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut tmp_guard = TmpCleanup(tmp_path.clone(), true);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
     let mut writer = BufWriter::new(file);
 
     // Reserve 64B header space (overwritten once offsets are finalized).
@@ -362,7 +374,7 @@ pub fn write_shard(
     writer.write_all(&footer)?;
     writer.flush()?;
 
-    // Write finalized header at offset 0 and sync to disk
+    // Write finalized header at offset 0, sync to disk, close handle, and atomically replace `path`.
     let mut file = writer
         .into_inner()
         .map_err(|e| ShardError::StdIo(e.into_error()))?;
@@ -370,6 +382,9 @@ pub fn write_shard(
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header_bytes)?;
     file.sync_all()?;
+    drop(file);
+    epochfork_core::atomic_replace(&tmp_path, path)?;
+    tmp_guard.1 = false;
 
     Ok(merkle_root)
 }
@@ -425,9 +440,25 @@ impl ShardReader {
 
         if (HEADER_SIZE as u64) > header.index_offset
             || idx_end > block_table_offset
-            || bt_end > footer_offset
+            || bt_end != footer_offset
         {
             return Err(ShardError::InvalidFooter);
+        }
+        // Only up to 63 bytes of zero-alignment padding is permitted between index and block table.
+        let idx_gap = block_table_offset - idx_end;
+        if idx_gap >= 64 {
+            return Err(ShardError::Corrupt(format!(
+                "unexpected unhashed gap of {idx_gap} bytes between DocIndex and BlockTable"
+            )));
+        }
+        if idx_gap > 0 {
+            let mut pad_buf = vec![0u8; idx_gap as usize];
+            io.read_exact_at(idx_end, &mut pad_buf)?;
+            if pad_buf.iter().any(|&b| b != 0) {
+                return Err(ShardError::Corrupt(
+                    "non-zero bytes in DocIndex/BlockTable alignment gap".into(),
+                ));
+            }
         }
 
         let bt_bytes_len =
@@ -442,14 +473,21 @@ impl ShardReader {
             .map(BlockEntry::from_bytes)
             .collect();
 
-        // Validate every BlockEntry before any block read allocates.
+        // Validate every BlockEntry before any block read allocates (monotonic non-overlapping!).
         let tok_width: u64 = if header.is_u16_tokens() { 2 } else { 4 };
         let mut sum_tokens: u64 = 0;
+        let mut prev_block_end: u64 = HEADER_SIZE as u64;
         for (idx, entry) in blocks.iter().enumerate() {
-            if entry.offset < HEADER_SIZE as u64 {
+            if entry.offset < prev_block_end {
                 return Err(ShardError::Corrupt(format!(
-                    "block {idx} offset {} precedes header end ({HEADER_SIZE})",
+                    "block {idx} offset {} overlaps prior region (min expected {prev_block_end})",
                     entry.offset
+                )));
+            }
+            let gap = entry.offset - prev_block_end;
+            if gap >= 64 {
+                return Err(ShardError::Corrupt(format!(
+                    "block {idx} has unexpected unhashed gap of {gap} bytes"
                 )));
             }
             let entry_end = entry
@@ -462,6 +500,7 @@ impl ShardReader {
                     header.index_offset
                 )));
             }
+            prev_block_end = entry_end;
             if entry.token_count == 0 || entry.token_count > header.block_tokens {
                 return Err(ShardError::Corrupt(format!(
                     "block {idx} token_count ({}) not in 1..={}",
@@ -753,8 +792,45 @@ impl ShardReader {
         Ok(out)
     }
 
-    /// Full cryptographic verification: checks every block CRC32C and the full BLAKE3 Merkle root.
+    /// Full cryptographic verification: re-reads header, blocks, index, block table, and footer
+    /// directly from disk (no memory/disk TOCTOU), verifying every block CRC32C and the BLAKE3 Merkle root.
     pub fn verify_integrity(&self) -> Result<(), ShardError> {
+        let mut hdr_disk = [0u8; HEADER_SIZE];
+        self.io.read_exact_at(0, &mut hdr_disk)?;
+        let disk_header = ShardHeader::from_bytes(&hdr_disk)?;
+        if disk_header != self.header {
+            return Err(ShardError::Corrupt(
+                "on-disk ShardHeader diverged from opened header".into(),
+            ));
+        }
+
+        let file_len = self.io.file_len();
+        if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
+            return Err(ShardError::InvalidFooter);
+        }
+        let footer_offset = file_len - FOOTER_SIZE as u64;
+        let mut footer_disk = [0u8; FOOTER_SIZE];
+        self.io.read_exact_at(footer_offset, &mut footer_disk)?;
+        if footer_disk[8..16] != FOOTER_MAGIC {
+            return Err(ShardError::InvalidFooter);
+        }
+        let bt_off_disk = u64::from_le_bytes(footer_disk[0..8].try_into().unwrap());
+        let mut merkle_disk = [0u8; 32];
+        merkle_disk.copy_from_slice(&footer_disk[16..48]);
+        if merkle_disk != self.merkle_root {
+            return Err(ShardError::MerkleMismatch);
+        }
+
+        let bt_bytes_len = (self.blocks.len() as u64)
+            .checked_mul(BLOCK_ENTRY_SIZE as u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(ShardError::InvalidFooter)?;
+        if bt_off_disk.checked_add(bt_bytes_len as u64) != Some(footer_offset) {
+            return Err(ShardError::InvalidFooter);
+        }
+        let mut bt_buf = vec![0u8; bt_bytes_len];
+        self.io.read_exact_at(bt_off_disk, &mut bt_buf)?;
+
         let mut block_merkle = Hasher::new();
         for (b_idx, entry) in self.blocks.iter().enumerate() {
             let mut payload = vec![0u8; entry.compressed_len as usize];
@@ -776,18 +852,13 @@ impl ShardReader {
         let mut idx_buf = vec![0u8; idx_len];
         self.io.read_exact_at(self.header.index_offset, &mut idx_buf)?;
 
-        let mut bt_buf = Vec::with_capacity(self.blocks.len() * BLOCK_ENTRY_SIZE);
-        for entry in &self.blocks {
-            bt_buf.extend_from_slice(&entry.to_bytes());
-        }
-
         let mut root_hasher = Hasher::new();
-        root_hasher.update(&self.header.to_bytes());
+        root_hasher.update(&hdr_disk);
         root_hasher.update(block_merkle.finalize().as_bytes());
         root_hasher.update(&idx_buf);
         root_hasher.update(&bt_buf);
         let computed = *root_hasher.finalize().as_bytes();
-        if computed != self.merkle_root {
+        if computed != merkle_disk {
             return Err(ShardError::MerkleMismatch);
         }
         Ok(())

@@ -177,74 +177,75 @@ def test_2_125m_llama_benchmark() -> dict:
         loader = epochfork.DataLoader(
             store_dir, "bench_v1", seq_len=512, batch_size=4, device="cuda:0", prefetch_batches=3, max_epochs=2
         )
-        ckptr = epochfork.Checkpointer(ckpt_dir, "llama125m", branch="main", base_interval=5, zstd_level=3, pinned_tile_mb=128)
+        with epochfork.Checkpointer(
+            ckpt_dir, "llama125m", branch="main", base_interval=5, zstd_level=3, pinned_tile_mb=128
+        ) as ckptr:
+            # Warmup 2 steps so AdamW states are materialized on GPU
+            for step in range(2):
+                batch = next(loader)
+                assert batch.input_ids.data_ptr() == batch.input_ids_ptr, "zero-copy DLPack pointer mismatch!"
+                logits = model(batch.input_ids)
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), batch.labels.view(-1), ignore_index=-100)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
 
-        # Warmup 2 steps so AdamW states are materialized on GPU
-        for step in range(2):
-            batch = next(loader)
-            assert batch.input_ids.data_ptr() == batch.input_ids_ptr, "zero-copy DLPack pointer mismatch!"
-            logits = model(batch.input_ids)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), batch.labels.view(-1), ignore_index=-100)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
+            torch.cuda.synchronize()
+            # Baseline 1: blocking torch.save (model + optimizer)
+            t_ts0 = time.perf_counter()
+            ts_path = os.path.join(td, "baseline_torch.pt")
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict()}, ts_path)
+            torch.cuda.synchronize()
+            torch_save_ms = (time.perf_counter() - t_ts0) * 1000.0
+            torch_save_mb = os.path.getsize(ts_path) / (1024 * 1024)
 
-        torch.cuda.synchronize()
-        # Baseline 1: blocking torch.save (model + optimizer)
-        t_ts0 = time.perf_counter()
-        ts_path = os.path.join(td, "baseline_torch.pt")
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict()}, ts_path)
-        torch.cuda.synchronize()
-        torch_save_ms = (time.perf_counter() - t_ts0) * 1000.0
-        torch_save_mb = os.path.getsize(ts_path) / (1024 * 1024)
+            # Baseline 2: safetensors (weights only, note: safetensors cannot save optimizer dict directly)
+            t_st0 = time.perf_counter()
+            st_path = os.path.join(td, "baseline_weights.safetensors")
+            # Save unique tensors (avoid shared tied weight error)
+            st_tensors = {k: v.contiguous() for k, v in model.state_dict().items() if k != "lm_head.weight"}
+            safetensors_save(st_tensors, st_path)
+            torch.cuda.synchronize()
+            st_save_ms = (time.perf_counter() - t_st0) * 1000.0
+            st_save_mb = os.path.getsize(st_path) / (1024 * 1024)
 
-        # Baseline 2: safetensors (weights only, note: safetensors cannot save optimizer dict directly)
-        t_st0 = time.perf_counter()
-        st_path = os.path.join(td, "baseline_weights.safetensors")
-        # Save unique tensors (avoid shared tied weight error)
-        st_tensors = {k: v.contiguous() for k, v in model.state_dict().items() if k != "lm_head.weight"}
-        safetensors_save(st_tensors, st_path)
-        torch.cuda.synchronize()
-        st_save_ms = (time.perf_counter() - t_st0) * 1000.0
-        st_save_mb = os.path.getsize(st_path) / (1024 * 1024)
+            # EpochFork Base checkpoint (step 2, async GPU->Pinned + background Zig AVX-512 + Zstd)
+            base_stall_ms = ckptr.save_async(2, model, opt, cursor_bytes=batch.cursor_bytes, force_base=True)
+            base_man = ckptr.flush()
 
-        # EpochFork Base checkpoint (step 2, async GPU->Pinned + background Zig AVX-512 + Zstd)
-        base_stall_ms = ckptr.save_async(2, model, opt, cursor_bytes=batch.cursor_bytes, force_base=True)
-        base_man = ckptr.flush()
+            # Train 4 more steps measuring throughput & packing density, then save O(1) Delta checkpoint
+            tok_total = 0
+            densities = []
+            t_tr0 = time.perf_counter()
+            for step in range(3, 7):
+                batch = next(loader)
+                densities.append(batch.packing_density)
+                tok_total += batch.real_tokens
+                logits = model(batch.input_ids)
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), batch.labels.view(-1), ignore_index=-100)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+            torch.cuda.synchronize()
+            tok_per_sec = tok_total / max(1e-6, time.perf_counter() - t_tr0)
 
-        # Train 4 more steps measuring throughput & packing density, then save O(1) Delta checkpoint
-        tok_total = 0
-        densities = []
-        t_tr0 = time.perf_counter()
-        for step in range(3, 7):
-            batch = next(loader)
-            densities.append(batch.packing_density)
-            tok_total += batch.real_tokens
-            logits = model(batch.input_ids)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), batch.labels.view(-1), ignore_index=-100)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-        torch.cuda.synchronize()
-        tok_per_sec = tok_total / max(1e-6, time.perf_counter() - t_tr0)
+            delta_stall_ms = ckptr.save_async(6, model, opt, cursor_bytes=batch.cursor_bytes, force_base=False)
+            delta_man = ckptr.flush()
 
-        delta_stall_ms = ckptr.save_async(6, model, opt, cursor_bytes=batch.cursor_bytes, force_base=False)
-        delta_man = ckptr.flush()
+            # Bit-exact restore verification on fresh model + AdamW!
+            ref_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            ref_opt_state = {
+                pid: {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in st.items()}
+                for pid, st in opt.state_dict()["state"].items()
+            }
+            del model, opt
+            torch.cuda.empty_cache()
 
-        # Bit-exact restore verification on fresh model + AdamW!
-        ref_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        ref_opt_state = {
-            pid: {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in st.items()}
-            for pid, st in opt.state_dict()["state"].items()
-        }
-        del model, opt
-        torch.cuda.empty_cache()
-
-        model2 = MiniLlama(vocab_size=32000, dim=768, n_layers=12, n_heads=12, ffn_dim=2048).to(
-            device="cuda:0", dtype=torch.bfloat16
-        )
-        opt2 = torch.optim.AdamW(model2.parameters(), lr=3e-4, fused=True)
-        ckptr.restore(6, model2, opt2, device="cuda:0")
+            model2 = MiniLlama(vocab_size=32000, dim=768, n_layers=12, n_heads=12, ffn_dim=2048).to(
+                device="cuda:0", dtype=torch.bfloat16
+            )
+            opt2 = torch.optim.AdamW(model2.parameters(), lr=3e-4, fused=True)
+            ckptr.restore(6, model2, opt2, device="cuda:0")
         for k, v in ref_sd.items():
             assert torch.equal(model2.state_dict()[k], v), f"restored weight mismatch on {k}"
         rest_opt = opt2.state_dict()["state"]
@@ -355,8 +356,8 @@ for step, batch in enumerate(loader):
         # Resume in fresh process with CHANGED world_size=2, batch_size=2 (elastic!)
         model_r = torch.nn.Sequential(torch.nn.Embedding(2048, 64), torch.nn.Linear(64, 2048)).cuda().to(torch.bfloat16)
         opt_r = torch.optim.AdamW(model_r.parameters(), lr=1e-3)
-        ckptr_r = epochfork.Checkpointer(ckpt_dir, "killrun", branch="main")
-        restored = ckptr_r.restore(2, model_r, opt_r, device="cuda:0")
+        with epochfork.Checkpointer(ckpt_dir, "killrun", branch="main") as ckptr_r:
+            restored = ckptr_r.restore(2, model_r, opt_r, device="cuda:0")
         cursor = restored["cursor_bytes"]
         assert cursor is not None
 
@@ -364,7 +365,8 @@ for step, batch in enumerate(loader):
         for rank in (0, 1):
             l_el = epochfork.DataLoader(
                 store_dir, "preempt_v1", seq_len=128, batch_size=2, device="cuda:0",
-                rank=rank, world_size=2, max_epochs=1, cursor_bytes=cursor
+                rank=rank, world_size=2, max_epochs=1, cursor_bytes=cursor,
+                end_of_epoch="allow_partial",
             )
             for b in l_el:
                 post_docs.extend(b.doc_ids)
@@ -423,7 +425,6 @@ def test_4_tls_hub_and_spike_bundle_for_rtx4060() -> dict:
     model = build_tiny().to("cuda:0")
     opt = torch.optim.AdamW(model.parameters(), lr=5e-3)
     loader = epochfork.DataLoader(store_dir, "spike_v1", seq_len=192, batch_size=2, device="cuda:0", max_epochs=3)
-    ckptr = epochfork.Checkpointer(ckpt_dir, "g4_spike_run", branch="main", base_interval=4)
     tracker = epochfork.RunTracker(ckpt_dir, "g4_spike_run", branch="main", view_hash=ing["view_hash"], spike_sigma=3.5, warmup=5)
 
     # Pre-train clean pattern so model has low baseline loss before step 0
@@ -436,26 +437,27 @@ def test_4_tls_hub_and_spike_bundle_for_rtx4060() -> dict:
     spike_step = None
     spike_alert = None
     last_ckpt = None
-    for step in range(40):
-        batch = next(loader)
-        logits = model(batch.input_ids)
-        loss = F.cross_entropy(logits.view(-1, 512), batch.labels.view(-1), ignore_index=-100)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        gnorm = math.sqrt(sum(float(p.grad.detach().float().norm(2).item()) ** 2 for p in model.parameters() if p.grad is not None))
-        opt.step()
+    with epochfork.Checkpointer(ckpt_dir, "g4_spike_run", branch="main", base_interval=4) as ckptr:
+        for step in range(40):
+            batch = next(loader)
+            logits = model(batch.input_ids)
+            loss = F.cross_entropy(logits.view(-1, 512), batch.labels.view(-1), ignore_index=-100)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gnorm = math.sqrt(sum(float(p.grad.detach().float().norm(2).item()) ** 2 for p in model.parameters() if p.grad is not None))
+            opt.step()
 
-        # Save clean checkpoint periodically (guaranteed base on first clean save, never saving on a toxic batch)
-        if 55 not in batch.doc_ids and (last_ckpt is None or step % 2 == 0):
-            ckptr.save_async(step, model, opt, cursor_bytes=batch.cursor_bytes, force_base=(last_ckpt is None))
-            ckptr.flush()
-            last_ckpt = step
+            # Save clean checkpoint periodically (guaranteed base on first clean save, never saving on a toxic batch)
+            if 55 not in batch.doc_ids and (last_ckpt is None or step % 2 == 0):
+                ckptr.save_async(step, model, opt, cursor_bytes=batch.cursor_bytes, force_base=(last_ckpt is None))
+                ckptr.flush()
+                last_ckpt = step
 
-        alert = tracker.log(step, batch, loss=float(loss.item()), grad_norm=gnorm, lr=5e-3, ckpt_step=last_ckpt)
-        if 55 in batch.doc_ids and spike_step is None and step >= 5 and last_ckpt is not None:
-            spike_step = step
-            spike_alert = alert
-            break
+            alert = tracker.log(step, batch, loss=float(loss.item()), grad_norm=gnorm, lr=5e-3, ckpt_step=last_ckpt)
+            if 55 in batch.doc_ids and spike_step is None and step >= 5 and last_ckpt is not None:
+                spike_step = step
+                spike_alert = alert
+                break
     tracker.sync()
     assert spike_step is not None, "toxic doc 55 never appeared in first 40 steps!"
     assert spike_alert is not None, f"MAD watchdog failed to flag toxic doc 55 at step {spike_step}!"
@@ -479,12 +481,14 @@ def test_4_tls_hub_and_spike_bundle_for_rtx4060() -> dict:
         client.pull_checkpoint_step(pull_ckpt, "g4_spike_run", "main", last_ckpt)
 
     # Verify pulled checkpoint restores bit-exact on G4
-    pulled_ckptr = epochfork.Checkpointer(pull_ckpt, "g4_spike_run", branch="main")
-    m_check = build_tiny().to("cuda:0")
-    pulled_ckptr.restore(last_ckpt, m_check, device="cuda:0")
+    with epochfork.Checkpointer(pull_ckpt, "g4_spike_run", branch="main") as pulled_ckptr:
+        m_check = build_tiny().to("cuda:0")
+        pulled_ckptr.restore(last_ckpt, m_check, device="cuda:0")
 
-    # Verify replay_blame ranks doc 55 #1 right on G4 (and we'll also replay the exported bundle on Windows RTX 4060!)
-    blame_res = epochfork.replay_blame(bundle_path, build_tiny, device="cuda:0")
+    # Verify replay_blame ranks doc 55 #1 against the Hub-pulled checkpoint directory!
+    blame_res = epochfork.replay_blame(
+        bundle_path, build_tiny, device="cuda:0", ckpt_root_override=pull_ckpt
+    )
     assert blame_res["top_culprit_doc_id"] == 55, f"expected culprit 55, got {blame_res['ranked_docs']}"
     print(f"  PASS: Watchdog caught doc 55 at step={spike_step} (loss={spike_alert['loss']:.4f} vs med={spike_alert['baseline_median_loss']:.4f})!")
     print(f"  PASS: TLS 1.3 Hub pushed step={last_ckpt} ({push_rep}) & bit-exact pulled!")

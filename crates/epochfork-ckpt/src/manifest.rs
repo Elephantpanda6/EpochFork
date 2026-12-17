@@ -87,9 +87,29 @@ pub struct CheckpointManifest {
     pub total_compressed_bytes: u64,
     pub stall_us: u64,
     pub data_file: String,
+    /// Content-addressed BLAKE3 digest over canonical manifest CBOR (with this field set to `None`).
+    #[serde(default)]
+    pub manifest_blake3: Option<[u8; 32]>,
+    /// Exact immutable data file of the anchored base checkpoint (guards base re-save).
+    #[serde(default)]
+    pub base_data_file: Option<String>,
+    /// Exact immutable `manifest_blake3` of the anchored base checkpoint (BUG-01).
+    #[serde(default)]
+    pub base_manifest_blake3: Option<[u8; 32]>,
 }
 
 impl CheckpointManifest {
+    pub fn compute_manifest_blake3(&self) -> Result<[u8; 32], String> {
+        let mut copy = self.clone();
+        copy.manifest_blake3 = None;
+        let mut buf = Vec::new();
+        ciborium::into_writer(&copy, &mut buf).map_err(|e| e.to_string())?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"epochfork.ckpt.manifest.v2");
+        h.update(&buf);
+        Ok(*h.finalize().as_bytes())
+    }
+
     pub fn compression_ratio(&self) -> f64 {
         if self.total_compressed_bytes == 0 {
             1.0

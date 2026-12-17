@@ -5,17 +5,19 @@
 
 use crate::wal::{read_wal, StepLineageRecord, WalError};
 use epochfork_ckpt::{
-    branch_dir, list_committed_steps, load_manifest, restore_checkpoint, BranchHead,
-    CheckpointManifest, CkptError, RestoredCheckpoint,
+    branch_dir, list_committed_steps, list_committed_steps_with_ancestry,
+    load_manifest_with_ancestry, restore_checkpoint, BranchHead, CheckpointManifest, CkptError,
+    RestoredCheckpoint,
 };
 use epochfork_core::{
-    atomic_write_bytes, validate_path_component, validate_shard_id, PathSafetyError, StreamCursor,
+    atomic_write_bytes, validate_path_component, validate_shard_id, validate_view_name,
+    PathSafetyError, StreamCursor,
 };
 use epochfork_store::{DatasetStore, ShardError, ShardReader, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -68,6 +70,9 @@ pub struct BranchSpec {
     pub quarantined_doc_ids: Vec<u64>,
     pub resume_cursor: Option<StreamCursor>,
     pub override_lr: Option<f64>,
+    /// True when changing the dataset view required rewinding `(doc_cursor, intra_doc_offset)` to `(0, 0)`.
+    #[serde(default)]
+    pub cursor_rewound: bool,
 }
 
 /// Forks a training run at `(from_branch, from_step)` into `new_branch` with ZERO checkpoint
@@ -94,6 +99,13 @@ pub fn branch_run(
             "new_branch '{new_branch}' must differ from from_branch '{from_branch}'"
         )));
     }
+    if let Some(lr) = override_lr {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(OpsError::InvalidBranch(format!(
+                "override_lr must be finite and > 0.0 (got {lr})"
+            )));
+        }
+    }
 
     let new_bdir = branch_dir(ckpt_root, run_id, new_branch);
     if new_bdir.join("BRANCH.cbor").exists()
@@ -103,11 +115,24 @@ pub fn branch_run(
         return Err(OpsError::BranchAlreadyExists(new_branch.to_string()));
     }
 
-    let parent_manifest = load_manifest(ckpt_root, run_id, from_branch, from_step)?;
+    let (_owner_branch, parent_manifest) =
+        load_manifest_with_ancestry(ckpt_root, run_id, from_branch, from_step)?;
     let store = DatasetStore::open_existing(store_root)?;
 
     let target_vm = if !drop_doc_ids.is_empty() || min_quality.is_some() {
-        let child_view_name = format!("{parent_view_name}__branch_{new_branch}");
+        // Scope derived view name by `(run_id, new_branch)` + short BLAKE3 suffix (capped <= 200B)
+        // to prevent cross-run MVCC view clobbering and NAME_MAX overflow (BUG-18).
+        let mut nh = blake3::Hasher::new();
+        nh.update(run_id.as_bytes());
+        nh.update(&[0]);
+        nh.update(parent_view_name.as_bytes());
+        nh.update(&[0]);
+        nh.update(new_branch.as_bytes());
+        let short_hex = hex::encode(&nh.finalize().as_bytes()[..6]);
+        let pv_trunc: String = parent_view_name.chars().take(64).collect();
+        let run_trunc: String = run_id.chars().take(40).collect();
+        let br_trunc: String = new_branch.chars().take(48).collect();
+        let child_view_name = format!("{pv_trunc}__{run_trunc}__b_{br_trunc}_{short_hex}");
         store.create_derived_view(
             parent_view_name,
             &child_view_name,
@@ -124,7 +149,8 @@ pub fn branch_run(
     // LIN-12: Preserve both `doc_cursor` and `intra_doc_offset` verbatim when the dataset view
     // is unchanged and in-bounds; when the view changed (`FeistelPermutation` keys on
     // `(view_hash, active_n)` and reshuffles `[0, active_n)`), reset `(doc_cursor, intra_doc_offset)`
-    // to `(0, 0)` while keeping `epoch` unchanged so `max_epochs=1` runs resume cleanly.
+    // to `(0, 0)` while recording `cursor_rewound = true` explicitly.
+    let mut cursor_rewound = false;
     let resume_cursor = parent_manifest.cursor.map(|mut c| {
         let old_view_hash = c.view_hash;
         c.view_hash = view_hash;
@@ -134,11 +160,22 @@ pub fn branch_run(
         if !unchanged_and_valid {
             c.doc_cursor = 0;
             c.intra_doc_offset = 0;
+            cursor_rewound = true;
         }
         c
     });
 
+    // Guard partial branch creation so an error before HEAD.cbor commits cleans up `new_bdir`.
+    struct BranchDirGuard(PathBuf, bool);
+    impl Drop for BranchDirGuard {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
     fs::create_dir_all(new_bdir.join("steps"))?;
+    let mut dir_guard = BranchDirGuard(new_bdir.clone(), true);
 
     let spec = BranchSpec {
         run_id: run_id.to_string(),
@@ -150,6 +187,7 @@ pub fn branch_run(
         quarantined_doc_ids: drop_doc_ids.to_vec(),
         resume_cursor,
         override_lr,
+        cursor_rewound,
     };
 
     let mut spec_bytes = Vec::new();
@@ -166,6 +204,7 @@ pub fn branch_run(
     let mut head_bytes = Vec::new();
     ciborium::into_writer(&head, &mut head_bytes).map_err(|e| OpsError::Cbor(e.to_string()))?;
     atomic_write_bytes(&new_bdir.join("HEAD.cbor"), &head_bytes)?;
+    dir_guard.1 = false;
 
     Ok(spec)
 }
@@ -238,7 +277,9 @@ fn select_latest_step_records<'a>(
     while seg_start > 0 {
         let prev = &records[seg_start - 1];
         let cur = &records[seg_start];
-        if prev.step > cur.step || (prev.step == cur.step && prev.micro_batch > cur.micro_batch) {
+        // BUG-18: `>=` ensures a same-step retry `(step=S, mb=0)` after crash at `(step=S, mb=0)`
+        // breaks the segment and does not merge stale pre-crash doc_ids into the latest attempt.
+        if prev.step > cur.step || (prev.step == cur.step && prev.micro_batch >= cur.micro_batch) {
             break;
         }
         seg_start -= 1;
@@ -366,6 +407,19 @@ pub fn export_blame_bundle(
 
     let store = DatasetStore::open_existing(store_root)?;
     let manifest = store.load_view_manifest(view_name)?;
+    // Verify WAL records match the requested dataset view_hash (when non-zero) so passing a
+    // wrong `--view` fails closed instead of attributing unrelated documents (BUG-18).
+    for &rec in &matching {
+        if rec.view_hash != [0u8; 32] && rec.view_hash != manifest.view_hash {
+            return Err(OpsError::Store(StoreError::IntegrityMismatch(format!(
+                "WAL step {} view_hash ({}) does not match view '{}' ({})",
+                rec.step,
+                hex::encode(rec.view_hash),
+                view_name,
+                hex::encode(manifest.view_hash)
+            ))));
+        }
+    }
     let mut shard_readers = Vec::with_capacity(manifest.shards.len());
     let mut shard_prefixes = Vec::with_capacity(manifest.shards.len());
     let mut prefix = 0u64;
@@ -469,7 +523,21 @@ pub fn export_blame_bundle(
 
     let mut raw = Vec::new();
     ciborium::into_writer(&bundle, &mut raw).map_err(|e| OpsError::Cbor(e.to_string()))?;
-    let comp = zstd::bulk::compress(&raw, 3).map_err(|e| OpsError::Zstd(e.to_string()))?;
+    if raw.len() as u64 > MAX_BLAME_BUNDLE_BYTES {
+        return Err(OpsError::Zstd(format!(
+            "blame bundle raw size ({} bytes) exceeds max limit ({MAX_BLAME_BUNDLE_BYTES} bytes)",
+            raw.len()
+        )));
+    }
+    let mut comp = Vec::new();
+    {
+        let mut enc =
+            zstd::stream::Encoder::new(&mut comp, 3).map_err(|e| OpsError::Zstd(e.to_string()))?;
+        enc.include_checksum(true)
+            .map_err(|e| OpsError::Zstd(e.to_string()))?;
+        enc.write_all(&raw).map_err(|e| OpsError::Zstd(e.to_string()))?;
+        enc.finish().map_err(|e| OpsError::Zstd(e.to_string()))?;
+    }
     atomic_write_bytes(out_path, &comp)?;
     Ok(bundle)
 }
@@ -507,6 +575,10 @@ pub(crate) fn load_blame_bundle_with_limit(
             raw.len()
         )));
     }
+    validate_path_component("run_id", &bundle.run_id)?;
+    validate_path_component("branch", &bundle.branch)?;
+    validate_path_component("pre_ckpt_branch", &bundle.pre_ckpt_branch)?;
+    validate_view_name(&bundle.view_name)?;
     Ok(bundle)
 }
 
@@ -550,7 +622,7 @@ where
             msg: "good_step must be < bad_step".into(),
         });
     }
-    let all_steps = list_committed_steps(ckpt_root, run_id, branch)?;
+    let all_steps = list_committed_steps_with_ancestry(ckpt_root, run_id, branch)?;
     let window: Vec<u64> = all_steps
         .into_iter()
         .filter(|&s| s >= good_step && s <= bad_step)
@@ -672,13 +744,30 @@ where
     let last_good = known_good_step;
     let first_bad = known_bad_step;
 
-    // Pull every document ingested in (last_good..=first_bad] from the run WAL
+    // Pull every document ingested in (last_good..=first_bad] from the latest monotonic segment
+    // of the run WAL so abandoned earlier retry attempts do not pollute suspect_doc_ids (BUG-18).
     let wal = read_wal(&wal_path(ckpt_root, run_id, branch))?;
     let mut suspect_set = BTreeSet::new();
-    for rec in wal.records {
-        if rec.step > last_good && rec.step <= first_bad {
-            for gid in rec.doc_ids {
-                suspect_set.insert(gid);
+    if let Some(last_idx) = wal
+        .records
+        .iter()
+        .rposition(|r| r.step > last_good && r.step <= first_bad)
+    {
+        let mut seg_start = last_idx;
+        while seg_start > 0 {
+            let prev = &wal.records[seg_start - 1];
+            let cur = &wal.records[seg_start];
+            if prev.step > cur.step || (prev.step == cur.step && prev.micro_batch >= cur.micro_batch)
+            {
+                break;
+            }
+            seg_start -= 1;
+        }
+        for rec in &wal.records[seg_start..=last_idx] {
+            if rec.step > last_good && rec.step <= first_bad {
+                for &gid in &rec.doc_ids {
+                    suspect_set.insert(gid);
+                }
             }
         }
     }
@@ -705,7 +794,7 @@ where
     F: FnMut(u64, &CheckpointManifest) -> Result<BisectVerdict, String>,
 {
     bisect_engine(ckpt_root, run_id, branch, good_step, bad_step, |step| {
-        let manifest = load_manifest(ckpt_root, run_id, branch, step)?;
+        let (_owner, manifest) = load_manifest_with_ancestry(ckpt_root, run_id, branch, step)?;
         eval_step(step, &manifest).map_err(|reason| OpsError::EvalFailed { step, reason })
     })
 }

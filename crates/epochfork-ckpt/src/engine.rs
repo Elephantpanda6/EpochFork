@@ -5,19 +5,35 @@ use crate::manifest::{BranchHead, CheckpointManifest, TensorChunkMeta, TensorCod
 use crossbeam_channel::{bounded, Sender};
 use epochfork_core::{
     atomic_replace, atomic_write_bytes, crc32c, delta_decode_bf16, delta_decode_fp32,
-    delta_encode_bf16, delta_encode_fp32, unique_temp_path, validate_path_component, KernelError,
-    PathSafetyError, StreamCursor,
+    delta_encode_bf16, delta_encode_fp32, unique_temp_path, validate_path_component, FileLock,
+    KernelError, PathSafetyError, StreamCursor,
 };
 use epochfork_cuda::{CudaContextHandle, CudaError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use thiserror::Error;
+
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ANCESTRY_DEPTH: usize = 64;
+
+fn decode_cbor_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CkptError> {
+    let mut cur = Cursor::new(bytes);
+    let val: T = ciborium::from_reader(&mut cur).map_err(|e| CkptError::Cbor(e.to_string()))?;
+    if cur.position() as usize != bytes.len() {
+        return Err(CkptError::Cbor(format!(
+            "trailing bytes after CBOR payload ({} of {} consumed)",
+            cur.position(),
+            bytes.len()
+        )));
+    }
+    Ok(val)
+}
 
 static REWRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -483,6 +499,7 @@ pub struct AsyncCheckpointer {
     last_err: Arc<Mutex<Option<String>>>,
     last_manifest: Arc<Mutex<Option<CheckpointManifest>>>,
     cuda_ctxs: HashMap<i32, (Arc<CudaContextHandle>, epochfork_cuda::CudaStream)>,
+    _writer_lock: FileLock,
 }
 
 impl AsyncCheckpointer {
@@ -491,7 +508,8 @@ impl AsyncCheckpointer {
         validate_path_component("branch", &cfg.branch)?;
 
         let bdir = cfg.branch_dir();
-        fs::create_dir_all(bdir.join("steps"))?;
+        fs::create_dir_all(bdir.join("steps").join("manifests"))?;
+        let writer_lock = FileLock::acquire_exclusive(&bdir.join(".writer.lock"))?;
 
         let (tx, rx) = bounded::<WorkerMsg>(cfg.max_in_flight.max(1) + 2);
         let last_err = Arc::new(Mutex::new(None));
@@ -506,12 +524,14 @@ impl AsyncCheckpointer {
             .spawn(move || {
                 let mut saves_since_base: usize = 0;
                 let mut active_base_step: Option<u64> = None;
+                let mut active_base_manifest_blake3: Option<[u8; 32]> = None;
+                let mut active_base_data_file: Option<String> = None;
                 let mut base_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WorkerMsg::Save(job) => {
-                            if err_bg.lock().unwrap().is_some() {
+                            if err_bg.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                                 continue;
                             }
                             let is_base = job.force_base
@@ -524,11 +544,15 @@ impl AsyncCheckpointer {
                                 &job,
                                 is_base,
                                 active_base_step.unwrap_or(job.step),
+                                active_base_manifest_blake3,
+                                active_base_data_file.as_deref(),
                                 &base_cache,
                             ) {
                                 Ok(manifest) => {
                                     if is_base {
                                         active_base_step = Some(job.step);
+                                        active_base_manifest_blake3 = manifest.manifest_blake3;
+                                        active_base_data_file = Some(manifest.data_file.clone());
                                         saves_since_base = 1;
                                         base_cache.clear();
                                         for t in job.tensors {
@@ -537,19 +561,21 @@ impl AsyncCheckpointer {
                                     } else {
                                         saves_since_base += 1;
                                     }
-                                    *man_bg.lock().unwrap() = Some(manifest);
+                                    *man_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(manifest);
                                 }
                                 Err(e) => {
-                                    *err_bg.lock().unwrap() = Some(e.to_string());
+                                    *err_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(e.to_string());
                                 }
                             }
                         }
                         WorkerMsg::Flush(reply) => {
-                            let err = err_bg.lock().unwrap().clone();
+                            let err = err_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             let res = if let Some(e) = err {
                                 Err(CkptError::BackgroundFailure(e))
                             } else {
-                                Ok(man_bg.lock().unwrap().clone())
+                                Ok(man_bg.lock().unwrap_or_else(|e| e.into_inner()).clone())
                             };
                             let _ = reply.send(res);
                         }
@@ -565,7 +591,14 @@ impl AsyncCheckpointer {
             last_err,
             last_manifest,
             cuda_ctxs: HashMap::new(),
+            _writer_lock: writer_lock,
         })
+    }
+
+    /// Clears a latched background worker error after the caller has inspected and repaired the
+    /// underlying storage issue (e.g., freed disk space or repaired `HEAD.cbor`).
+    pub fn reset_error(&mut self) {
+        *self.last_err.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Stage 1 (on training thread): captures GPU tensors via non-blocking pinned D2H DMA
@@ -580,9 +613,65 @@ impl AsyncCheckpointer {
         metadata_json: String,
         force_base: bool,
     ) -> Result<u64, CkptError> {
+        self.save_async_with_streams(
+            step,
+            tensors,
+            cursor,
+            rng_blob,
+            metadata_json,
+            force_base,
+            &[],
+        )
+    }
+
+    /// Stage 1 with explicit `(device_ordinal, raw_cuda_stream_ptr)` pairs to wait on GPU-side
+    /// via `cuStreamWaitEvent` before D2H DMA (eliminating inter-stream races without host sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_async_with_streams(
+        &mut self,
+        step: u64,
+        tensors: Vec<TensorInput>,
+        cursor: Option<StreamCursor>,
+        rng_blob: Option<Vec<u8>>,
+        metadata_json: String,
+        force_base: bool,
+        wait_cuda_streams: &[(i32, u64)],
+    ) -> Result<u64, CkptError> {
         // Surface any prior background failure early (fail closed)
-        if let Some(err) = self.last_err.lock().unwrap().clone() {
+        if let Some(err) = self
+            .last_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return Err(CkptError::BackgroundFailure(err));
+        }
+
+        // Reject duplicate tensor names up front (BUG-18)
+        {
+            let mut seen_names = HashSet::with_capacity(tensors.len());
+            for t in &tensors {
+                if !seen_names.insert(t.name.as_str()) {
+                    return Err(CkptError::InvalidTensor(
+                        t.name.clone(),
+                        "duplicate tensor name in checkpoint save".into(),
+                    ));
+                }
+            }
+        }
+
+        // Issue GPU-side cuStreamWaitEvent for any caller-specified compute/NCCL streams (BUG-04).
+        for &(dev_ord, raw_stream_u64) in wait_cuda_streams {
+            if !self.cuda_ctxs.contains_key(&dev_ord) {
+                let ctx = CudaContextHandle::retain_primary(dev_ord)?;
+                let stream = ctx.create_stream()?;
+                self.cuda_ctxs.insert(dev_ord, (ctx, stream));
+            }
+            let (ctx, copy_stream) = self.cuda_ctxs.get(&dev_ord).unwrap();
+            let raw_stream = raw_stream_u64 as epochfork_cuda::CuStream;
+            // SAFETY: Caller supplies valid active CUDA stream handle (or 0 for default stream).
+            let ev = unsafe { ctx.record_event_on_raw_stream(raw_stream)? };
+            copy_stream.wait_event(&ev)?;
         }
 
         let t0 = Instant::now();
@@ -735,11 +824,26 @@ fn write_job_atomic(
     job: &SnapshotJob,
     is_base: bool,
     base_step: u64,
+    base_manifest_blake3: Option<[u8; 32]>,
+    base_data_file: Option<&str>,
     base_cache: &HashMap<String, Vec<u8>>,
 ) -> Result<CheckpointManifest, CkptError> {
     let bdir = cfg.branch_dir();
     let steps_dir = bdir.join("steps");
-    fs::create_dir_all(&steps_dir)?;
+    let manifests_dir = steps_dir.join("manifests");
+    fs::create_dir_all(&manifests_dir)?;
+
+    // Validate & read existing HEAD.cbor BEFORE publishing any step data/manifest so a corrupt
+    // HEAD.cbor fails closed without leaving a half-committed step on disk (BUG-08).
+    let head_path = bdir.join("HEAD.cbor");
+    let (parent_branch, forked_from_step, prev_latest) = match fs::read(&head_path) {
+        Ok(b) => {
+            let h: BranchHead = decode_cbor_exact(&b)?;
+            (h.parent_branch, h.forked_from_step, h.latest_step)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None, 0),
+        Err(e) => return Err(CkptError::Io(e)),
+    };
 
     let data_name = {
         let primary = data_filename(job.step);
@@ -833,8 +937,8 @@ fn write_job_atomic(
     atomic_replace(&data_tmp, &data_final)?;
     tmp_guard.disarm();
 
-    let manifest = CheckpointManifest {
-        version: 1,
+    let mut manifest = CheckpointManifest {
+        version: 2,
         run_id: cfg.run_id.clone(),
         branch: cfg.branch.clone(),
         step: job.step,
@@ -849,21 +953,28 @@ fn write_job_atomic(
         total_compressed_bytes: total_comp,
         stall_us: job.stall_us,
         data_file: data_name,
+        manifest_blake3: None,
+        base_data_file: if is_base {
+            None
+        } else {
+            base_data_file.map(str::to_string)
+        },
+        base_manifest_blake3: if is_base { None } else { base_manifest_blake3 },
     };
+    let mhash = manifest
+        .compute_manifest_blake3()
+        .map_err(CkptError::Cbor)?;
+    manifest.manifest_blake3 = Some(mhash);
+
+    // Persist an immutable content-addressed copy so re-saving a base step NEVER breaks
+    // existing delta checkpoints anchored to the previous base (BUG-01).
+    let immutable_mpath = manifests_dir.join(format!("{}.manifest.cbor", hex::encode(mhash)));
+    if !immutable_mpath.exists() {
+        atomic_write_cbor(&immutable_mpath, &manifest)?;
+    }
 
     atomic_write_cbor(&manifest_path(&bdir, job.step), &manifest)?;
 
-    // Update branch HEAD atomically (preserving fork ancestry if already set, never swallowing corruption)
-    let head_path = bdir.join("HEAD.cbor");
-    let (parent_branch, forked_from_step, prev_latest) = match fs::read(&head_path) {
-        Ok(b) => {
-            let h: BranchHead =
-                ciborium::from_reader(&b[..]).map_err(|e| CkptError::Cbor(e.to_string()))?;
-            (h.parent_branch, h.forked_from_step, h.latest_step)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None, 0),
-        Err(e) => return Err(CkptError::Io(e)),
-    };
     let head = BranchHead {
         run_id: cfg.run_id.clone(),
         branch: cfg.branch.clone(),
@@ -873,6 +984,70 @@ fn write_job_atomic(
     };
     atomic_write_cbor(&head_path, &head)?;
 
+    Ok(manifest)
+}
+
+fn validate_loaded_manifest(
+    manifest: &CheckpointManifest,
+    expected_run_id: &str,
+    expected_branch: &str,
+    expected_step: u64,
+) -> Result<(), CkptError> {
+    if manifest.version != 1 && manifest.version != 2 {
+        return Err(CkptError::InvalidTensor(
+            format!("{expected_branch}:{expected_step}"),
+            format!("unsupported manifest version {}", manifest.version),
+        ));
+    }
+    if manifest.run_id != expected_run_id
+        || manifest.branch != expected_branch
+        || manifest.step != expected_step
+    {
+        return Err(CkptError::IntegrityMismatch {
+            name: format!(
+                "manifest identity ({}/{}/{}) != requested ({expected_run_id}/{expected_branch}/{expected_step})",
+                manifest.run_id, manifest.branch, manifest.step
+            ),
+        });
+    }
+    validate_path_component("data_file", &manifest.data_file)?;
+    if !manifest.is_base || !manifest.base_branch.is_empty() {
+        validate_path_component("base_branch", &manifest.base_branch)?;
+    }
+    if let Some(ref bdf) = manifest.base_data_file {
+        validate_path_component("base_data_file", bdf)?;
+    }
+    if let Some(expected_hash) = manifest.manifest_blake3 {
+        let actual_hash = manifest
+            .compute_manifest_blake3()
+            .map_err(CkptError::Cbor)?;
+        if actual_hash != expected_hash {
+            return Err(CkptError::IntegrityMismatch {
+                name: format!("manifest_blake3 ({expected_branch}:{expected_step})"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_manifest_file(
+    mpath: &Path,
+    run_id: &str,
+    branch: &str,
+    step: u64,
+) -> Result<CheckpointManifest, CkptError> {
+    let meta = fs::metadata(mpath)?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(CkptError::IntegrityMismatch {
+            name: format!(
+                "manifest file size ({} bytes) exceeds limit ({MAX_MANIFEST_BYTES})",
+                meta.len()
+            ),
+        });
+    }
+    let bytes = fs::read(mpath)?;
+    let manifest: CheckpointManifest = decode_cbor_exact(&bytes)?;
+    validate_loaded_manifest(&manifest, run_id, branch, step)?;
     Ok(manifest)
 }
 
@@ -893,14 +1068,72 @@ pub fn load_manifest(
             step,
         });
     }
-    let bytes = fs::read(&mpath)?;
-    let manifest: CheckpointManifest =
-        ciborium::from_reader(&bytes[..]).map_err(|e| CkptError::Cbor(e.to_string()))?;
-    validate_path_component("data_file", &manifest.data_file)?;
-    if !manifest.is_base || !manifest.base_branch.is_empty() {
-        validate_path_component("base_branch", &manifest.base_branch)?;
+    read_manifest_file(&mpath, run_id, branch, step)
+}
+
+fn read_branch_parent(
+    root: &Path,
+    run_id: &str,
+    branch: &str,
+) -> Result<Option<(String, u64)>, CkptError> {
+    let head_path = branch_dir(root, run_id, branch).join("HEAD.cbor");
+    match fs::read(&head_path) {
+        Ok(b) => {
+            let h: BranchHead = decode_cbor_exact(&b)?;
+            if let (Some(pb), Some(fs_step)) = (h.parent_branch, h.forked_from_step) {
+                validate_path_component("parent_branch", &pb)?;
+                return Ok(Some((pb, fs_step)));
+            }
+            Ok(None)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CkptError::Io(e)),
     }
-    Ok(manifest)
+}
+
+/// Resolves `(actual_owner_branch, CheckpointManifest)` for `(branch, step)`, walking parent
+/// fork ancestry (`HEAD.cbor`) if `step` was inherited from an ancestor branch (BUG-18).
+pub fn load_manifest_with_ancestry(
+    root: &Path,
+    run_id: &str,
+    branch: &str,
+    step: u64,
+) -> Result<(String, CheckpointManifest), CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
+    let mut cur = branch.to_string();
+    let mut visited = HashSet::new();
+    let mut max_step: Option<u64> = None;
+
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        if max_step.map_or(true, |cap| step <= cap) {
+            let bdir = branch_dir(root, run_id, &cur);
+            let mpath = manifest_path(&bdir, step);
+            if mpath.exists() {
+                let m = read_manifest_file(&mpath, run_id, &cur, step)?;
+                return Ok((cur, m));
+            }
+        }
+        match read_branch_parent(root, run_id, &cur)? {
+            Some((pb, fork_step)) => {
+                max_step = Some(match max_step {
+                    Some(prev) => prev.min(fork_step),
+                    None => fork_step,
+                });
+                cur = pb;
+            }
+            None => break,
+        }
+    }
+
+    Err(CkptError::NotFound {
+        branch: branch.to_string(),
+        step,
+    })
 }
 
 pub fn list_committed_steps(root: &Path, run_id: &str, branch: &str) -> Result<Vec<u64>, CkptError> {
@@ -914,18 +1147,65 @@ pub fn list_committed_steps(root: &Path, run_id: &str, branch: &str) -> Result<V
     let mut steps = Vec::new();
     for entry in fs::read_dir(&steps_dir)? {
         let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let fname = entry.file_name().to_string_lossy().to_string();
         if let Some(rest) = fname
             .strip_prefix("step_")
             .and_then(|s| s.strip_suffix(".manifest.cbor"))
         {
             if let Ok(step) = rest.parse::<u64>() {
-                steps.push(step);
+                if fname == format!("step_{step:08}.manifest.cbor") {
+                    steps.push(step);
+                }
             }
         }
     }
     steps.sort_unstable();
+    steps.dedup();
     Ok(steps)
+}
+
+/// Lists all committed steps visible on `branch`, including inherited steps `<= forked_from_step`
+/// from ancestor branches.
+pub fn list_committed_steps_with_ancestry(
+    root: &Path,
+    run_id: &str,
+    branch: &str,
+) -> Result<Vec<u64>, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
+    let mut all = Vec::new();
+    let mut cur = branch.to_string();
+    let mut visited = HashSet::new();
+    let mut max_step: Option<u64> = None;
+
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        let steps = list_committed_steps(root, run_id, &cur)?;
+        for s in steps {
+            if max_step.map_or(true, |cap| s <= cap) {
+                all.push(s);
+            }
+        }
+        match read_branch_parent(root, run_id, &cur)? {
+            Some((pb, fork_step)) => {
+                max_step = Some(match max_step {
+                    Some(prev) => prev.min(fork_step),
+                    None => fork_step,
+                });
+                cur = pb;
+            }
+            None => break,
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    Ok(all)
 }
 
 fn read_chunk_bytes(
@@ -963,39 +1243,56 @@ fn read_chunk_bytes(
     Ok(comp)
 }
 
-fn restore_checkpoint_inner(
+fn restore_from_manifest(
     root: &Path,
     run_id: &str,
-    branch: &str,
-    step: u64,
+    owner_branch: &str,
+    manifest: CheckpointManifest,
     allow_delta: bool,
 ) -> Result<RestoredCheckpoint, CkptError> {
-    validate_path_component("run_id", run_id)?;
-    validate_path_component("branch", branch)?;
-
-    let manifest = load_manifest(root, run_id, branch, step)?;
     if !manifest.is_base && !allow_delta {
         return Err(CkptError::InvalidTensor(
-            format!("{branch}:{step}"),
+            format!("{owner_branch}:{}", manifest.step),
             "referenced base checkpoint is itself a delta (chained deltas / cycles are forbidden)"
                 .into(),
         ));
     }
 
     let base_map: HashMap<String, Vec<u8>> = if !manifest.is_base {
-        if manifest.base_branch == branch && manifest.base_step == step {
+        if manifest.base_branch == owner_branch && manifest.base_step == manifest.step {
             return Err(CkptError::InvalidTensor(
-                format!("{branch}:{step}"),
+                format!("{owner_branch}:{}", manifest.step),
                 "self-referential delta checkpoint (base_branch/base_step equals self)".into(),
             ));
         }
-        let base_ckpt = restore_checkpoint_inner(
-            root,
-            run_id,
-            &manifest.base_branch,
-            manifest.base_step,
-            false,
-        )?;
+        // Prefer immutable content-addressed base manifest (immune to base step re-saves, BUG-01).
+        let base_ckpt = if let Some(base_hash) = manifest.base_manifest_blake3 {
+            let imm_path = branch_dir(root, run_id, &manifest.base_branch)
+                .join("steps")
+                .join("manifests")
+                .join(format!("{}.manifest.cbor", hex::encode(base_hash)));
+            if imm_path.exists() {
+                let bm =
+                    read_manifest_file(&imm_path, run_id, &manifest.base_branch, manifest.base_step)?;
+                restore_from_manifest(root, run_id, &manifest.base_branch, bm, false)?
+            } else {
+                restore_checkpoint_inner(
+                    root,
+                    run_id,
+                    &manifest.base_branch,
+                    manifest.base_step,
+                    false,
+                )?
+            }
+        } else {
+            restore_checkpoint_inner(
+                root,
+                run_id,
+                &manifest.base_branch,
+                manifest.base_step,
+                false,
+            )?
+        };
         base_ckpt
             .tensors
             .into_iter()
@@ -1005,7 +1302,7 @@ fn restore_checkpoint_inner(
         HashMap::new()
     };
 
-    let data_path = branch_dir(root, run_id, branch)
+    let data_path = branch_dir(root, run_id, owner_branch)
         .join("steps")
         .join(&manifest.data_file);
     let mut file = File::open(&data_path)?;
@@ -1036,6 +1333,20 @@ fn restore_checkpoint_inner(
         rng_blob,
         tensors: restored_tensors,
     })
+}
+
+fn restore_checkpoint_inner(
+    root: &Path,
+    run_id: &str,
+    branch: &str,
+    step: u64,
+    allow_delta: bool,
+) -> Result<RestoredCheckpoint, CkptError> {
+    validate_path_component("run_id", run_id)?;
+    validate_path_component("branch", branch)?;
+
+    let (owner_branch, manifest) = load_manifest_with_ancestry(root, run_id, branch, step)?;
+    restore_from_manifest(root, run_id, &owner_branch, manifest, allow_delta)
 }
 
 /// Restores any committed checkpoint in O(1) hops (at most 1 Base + 1 Delta),

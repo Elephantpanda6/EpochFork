@@ -36,6 +36,7 @@ pub enum MsgType {
     CkptCommitAck = 24,
     CkptDownloadReq = 25,
     CkptDownloadResp = 26,
+    StreamReset = 27,
     Error = 255,
 }
 
@@ -56,6 +57,7 @@ impl MsgType {
             24 => Ok(Self::CkptCommitAck),
             25 => Ok(Self::CkptDownloadReq),
             26 => Ok(Self::CkptDownloadResp),
+            27 => Ok(Self::StreamReset),
             255 => Ok(Self::Error),
             other => Err(ProtoError::UnknownMsgType(other)),
         }
@@ -165,16 +167,103 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         crc,
         frame.seq,
     );
-    writer.write_all(&hdr).await?;
+    // Coalesce header + payload + optional MAC into a single contiguous write so TLS 1.3
+    // emits 1 AEAD record instead of 3 (Wave 0E).
+    let total_len =
+        FRAME_HEADER_LEN + frame.payload.len() + if mac_key.is_some() { FRAME_MAC_LEN } else { 0 };
+    let mut wire = Vec::with_capacity(total_len);
+    wire.extend_from_slice(&hdr);
     if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload).await?;
+        wire.extend_from_slice(&frame.payload);
     }
     if let Some(key) = mac_key {
         let mac = compute_mac(key, &hdr, &frame.payload);
-        writer.write_all(&mac).await?;
+        wire.extend_from_slice(&mac);
     }
+    writer.write_all(&wire).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Reads a bounded pre-auth handshake frame (`Hello`), verifying CRC32C and returning
+/// `(frame, mac_valid)` so the Hub can reply with an explicit `401` on wrong tokens
+/// instead of closing TCP with `UnexpectedEof` (BUG-19).
+pub async fn read_hello_frame_checked<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expected_mac_key: &[u8; 32],
+    max_payload_len: usize,
+) -> Result<(Frame, bool), ProtoError> {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    reader.read_exact(&mut hdr).await?;
+    let magic: [u8; 4] = hdr[0..4].try_into().unwrap();
+    if magic != FRAME_MAGIC {
+        return Err(ProtoError::BadMagic(magic));
+    }
+    let stream_id = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let msg_type = MsgType::from_u8(hdr[8])?;
+    let flags = hdr[9];
+    let payload_len = u32::from_le_bytes(hdr[10..14].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(hdr[14..18].try_into().unwrap());
+    let mut seq_buf = [0u8; 8];
+    seq_buf[0..6].copy_from_slice(&hdr[18..24]);
+    let seq = u64::from_le_bytes(seq_buf);
+
+    let effective_limit = max_payload_len.min(MAX_PAYLOAD_BYTES);
+    if payload_len > effective_limit {
+        return Err(ProtoError::PayloadTooLarge(payload_len));
+    }
+    let has_mac = (flags & FLAG_MAC) != 0;
+
+    let mut payload = Vec::new();
+    if payload_len > 0 {
+        let mut remaining = payload_len;
+        let mut scratch = vec![0u8; payload_len.min(READ_PAYLOAD_STEP_BYTES)];
+        let mut limited = (&mut *reader).take(payload_len as u64);
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = limited.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                return Err(ProtoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading frame payload",
+                )));
+            }
+            payload.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+    }
+
+    let actual_crc = crc32c(0, &payload);
+    if actual_crc != expected_crc {
+        return Err(ProtoError::CrcMismatch {
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+
+    let mac_valid = if has_mac {
+        let mut got_mac = [0u8; FRAME_MAC_LEN];
+        reader.read_exact(&mut got_mac).await?;
+        let exp_mac = compute_mac(expected_mac_key, &hdr, &payload);
+        let mut diff = 0u8;
+        for i in 0..FRAME_MAC_LEN {
+            diff |= got_mac[i] ^ exp_mac[i];
+        }
+        diff == 0
+    } else {
+        false
+    };
+
+    Ok((
+        Frame {
+            stream_id,
+            msg_type,
+            flags,
+            seq,
+            payload,
+        },
+        mac_valid,
+    ))
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(

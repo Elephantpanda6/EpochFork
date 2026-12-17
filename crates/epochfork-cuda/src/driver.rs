@@ -23,13 +23,19 @@ pub type CuFunction = *mut c_void;
 pub type CuDevicePtr = u64;
 
 pub const CUDA_SUCCESS: CuResult = 0;
+pub const CUDA_ERROR_NOT_READY: CuResult = 600;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_int = 2;
+const CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL: c_int = 9;
+const CU_MEMORYTYPE_DEVICE: c_uint = 2;
+const CU_JIT_ERROR_LOG_BUFFER: c_int = 5;
+const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
 
 const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 const FATBIN_HEADER_MIN_SIZE: usize = 16;
-const FATBIN_ENTRY_HEADER_MIN_SIZE: usize = 16;
+const FATBIN_ENTRY_HEADER_MIN_SIZE: usize = 64;
 const ELF64_HEADER_MIN_SIZE: usize = 64;
 
 #[cfg(windows)]
@@ -41,6 +47,12 @@ pub enum CudaError {
     DriverUnavailable(String),
     #[error("CUDA Driver API error in {op}: code {code}")]
     Api { op: &'static str, code: CuResult },
+    #[error("CUDA Driver API error in {op}: code {code} ({detail})")]
+    ApiDetail {
+        op: &'static str,
+        code: CuResult,
+        detail: String,
+    },
     #[error("CUDA device index {0} out of range (count={1})")]
     InvalidDevice(i32, i32),
     #[error("requested zero-byte CUDA allocation")]
@@ -83,10 +95,15 @@ struct DriverFns {
     cuStreamCreate: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     cuStreamDestroy_v2: unsafe extern "C" fn(CuStream) -> CuResult,
     cuStreamSynchronize: unsafe extern "C" fn(CuStream) -> CuResult,
+    cuStreamWaitEvent: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
     cuEventCreate: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
     cuEventDestroy_v2: unsafe extern "C" fn(CuEvent) -> CuResult,
     cuEventRecord: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
     cuEventSynchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
+    cuEventQuery: unsafe extern "C" fn(CuEvent) -> CuResult,
+    cuPointerGetAttribute: unsafe extern "C" fn(*mut c_void, c_int, CuDevicePtr) -> CuResult,
+    cuMemAllocAsync: Option<unsafe extern "C" fn(*mut CuDevicePtr, usize, CuStream) -> CuResult>,
+    cuMemFreeAsync: Option<unsafe extern "C" fn(CuDevicePtr, CuStream) -> CuResult>,
     cuModuleLoadDataEx: unsafe extern "C" fn(
         *mut CuModule,
         *const c_void,
@@ -161,6 +178,16 @@ fn load_driver_once() -> Result<Arc<DriverFns>, CudaError> {
             }};
         }
 
+        macro_rules! opt_sym {
+            ($name:ident, $ty:ty) => {{
+                unsafe {
+                    lib.get::<$ty>(concat!(stringify!($name), "\0").as_bytes())
+                        .ok()
+                        .map(|s| *s)
+                }
+            }};
+        }
+
         let fns = DriverFns {
             cuInit: sym!(cuInit, unsafe extern "C" fn(c_uint) -> CuResult),
             cuDeviceGetCount: sym!(cuDeviceGetCount, unsafe extern "C" fn(*mut c_int) -> CuResult),
@@ -224,6 +251,10 @@ fn load_driver_once() -> Result<Arc<DriverFns>, CudaError> {
                 cuStreamSynchronize,
                 unsafe extern "C" fn(CuStream) -> CuResult
             ),
+            cuStreamWaitEvent: sym!(
+                cuStreamWaitEvent,
+                unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult
+            ),
             cuEventCreate: sym!(
                 cuEventCreate,
                 unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult
@@ -239,6 +270,19 @@ fn load_driver_once() -> Result<Arc<DriverFns>, CudaError> {
             cuEventSynchronize: sym!(
                 cuEventSynchronize,
                 unsafe extern "C" fn(CuEvent) -> CuResult
+            ),
+            cuEventQuery: sym!(cuEventQuery, unsafe extern "C" fn(CuEvent) -> CuResult),
+            cuPointerGetAttribute: sym!(
+                cuPointerGetAttribute,
+                unsafe extern "C" fn(*mut c_void, c_int, CuDevicePtr) -> CuResult
+            ),
+            cuMemAllocAsync: opt_sym!(
+                cuMemAllocAsync,
+                unsafe extern "C" fn(*mut CuDevicePtr, usize, CuStream) -> CuResult
+            ),
+            cuMemFreeAsync: opt_sym!(
+                cuMemFreeAsync,
+                unsafe extern "C" fn(CuDevicePtr, CuStream) -> CuResult
             ),
             cuModuleLoadDataEx: sym!(
                 cuModuleLoadDataEx,
@@ -373,6 +417,12 @@ pub(crate) fn validate_module_image(image: &[u8]) -> Result<ValidatedModuleImage
                 FATBIN_HEADER_MIN_SIZE
             )));
         }
+        let version = u16::from_le_bytes(image[4..6].try_into().unwrap());
+        if version != 1 {
+            return Err(CudaError::InvalidArg(format!(
+                "unsupported fatbin outer version {version} (expected 1)"
+            )));
+        }
         let header_size = u16::from_le_bytes(image[6..8].try_into().unwrap()) as usize;
         if header_size < FATBIN_HEADER_MIN_SIZE {
             return Err(CudaError::InvalidArg(format!(
@@ -444,6 +494,85 @@ pub(crate) fn validate_module_image(image: &[u8]) -> Result<ValidatedModuleImage
                 image.len(),
                 ELF64_HEADER_MIN_SIZE
             )));
+        }
+        // Validate ELF64 little-endian header & program/section table bounds so cuModuleLoadDataEx
+        // can never read out of bounds past `image`.
+        if image[4] != 2 || image[5] != 1 {
+            return Err(CudaError::InvalidArg(format!(
+                "unsupported ELF cubin class/endianness ({}, {})",
+                image[4], image[5]
+            )));
+        }
+        let e_phoff = u64::from_le_bytes(image[32..40].try_into().unwrap());
+        let e_shoff = u64::from_le_bytes(image[40..48].try_into().unwrap());
+        let e_phentsize = u16::from_le_bytes(image[54..56].try_into().unwrap()) as u64;
+        let e_phnum = u16::from_le_bytes(image[56..58].try_into().unwrap()) as u64;
+        let e_shentsize = u16::from_le_bytes(image[58..60].try_into().unwrap()) as u64;
+        let e_shnum = u16::from_le_bytes(image[60..62].try_into().unwrap()) as u64;
+        let img_len = image.len() as u64;
+
+        if e_phnum > 0 {
+            if e_phentsize < 56 {
+                return Err(CudaError::InvalidArg(format!(
+                    "invalid ELF64 e_phentsize {e_phentsize} (< 56)"
+                )));
+            }
+            let ph_table_end = e_phentsize
+                .checked_mul(e_phnum)
+                .and_then(|n| e_phoff.checked_add(n))
+                .ok_or_else(|| CudaError::InvalidArg("ELF64 program header table overflow".into()))?;
+            if ph_table_end > img_len {
+                return Err(CudaError::InvalidArg(format!(
+                    "ELF64 program header table end ({ph_table_end}) exceeds image len ({img_len})"
+                )));
+            }
+            for i in 0..e_phnum {
+                let off = (e_phoff + i * e_phentsize) as usize;
+                let p_offset = u64::from_le_bytes(image[off + 8..off + 16].try_into().unwrap());
+                let p_filesz = u64::from_le_bytes(image[off + 32..off + 40].try_into().unwrap());
+                let seg_end = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or_else(|| CudaError::InvalidArg("ELF64 segment range overflow".into()))?;
+                if seg_end > img_len {
+                    return Err(CudaError::InvalidArg(format!(
+                        "ELF64 segment {i} end ({seg_end}) exceeds image len ({img_len})"
+                    )));
+                }
+            }
+        }
+        if e_shnum > 0 {
+            if e_shentsize < 64 {
+                return Err(CudaError::InvalidArg(format!(
+                    "invalid ELF64 e_shentsize {e_shentsize} (< 64)"
+                )));
+            }
+            let sh_table_end = e_shentsize
+                .checked_mul(e_shnum)
+                .and_then(|n| e_shoff.checked_add(n))
+                .ok_or_else(|| CudaError::InvalidArg("ELF64 section header table overflow".into()))?;
+            if sh_table_end > img_len {
+                return Err(CudaError::InvalidArg(format!(
+                    "ELF64 section header table end ({sh_table_end}) exceeds image len ({img_len})"
+                )));
+            }
+            for i in 0..e_shnum {
+                let off = (e_shoff + i * e_shentsize) as usize;
+                let sh_type = u32::from_le_bytes(image[off + 4..off + 8].try_into().unwrap());
+                if sh_type == 8 {
+                    // SHT_NOBITS occupies no bytes in the file image.
+                    continue;
+                }
+                let sh_offset = u64::from_le_bytes(image[off + 24..off + 32].try_into().unwrap());
+                let sh_size = u64::from_le_bytes(image[off + 32..off + 40].try_into().unwrap());
+                let sec_end = sh_offset
+                    .checked_add(sh_size)
+                    .ok_or_else(|| CudaError::InvalidArg("ELF64 section range overflow".into()))?;
+                if sec_end > img_len {
+                    return Err(CudaError::InvalidArg(format!(
+                        "ELF64 section {i} end ({sec_end}) exceeds image len ({img_len})"
+                    )));
+                }
+            }
         }
         if (image.as_ptr() as usize) % 8 != 0 {
             return Ok(ValidatedModuleImage::Aligned(copy_aligned_u64(image)));
@@ -636,6 +765,106 @@ impl CudaContextHandle {
         })
     }
 
+    /// Records a CUDA event on an arbitrary external/borrowed stream (e.g. PyTorch's
+    /// `torch.cuda.current_stream().cuda_stream`) without taking ownership of that stream.
+    ///
+    /// # Safety
+    /// `raw_stream` must be a valid CUDA stream handle for this context (or null for default stream).
+    pub unsafe fn record_event_on_raw_stream(
+        self: &Arc<Self>,
+        raw_stream: CuStream,
+    ) -> Result<CudaEvent, CudaError> {
+        let _guard = ContextGuard::enter(self)?;
+        let mut ev: CuEvent = ptr::null_mut();
+        check(
+            "cuEventCreate",
+            (self.drv.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING),
+        )?;
+        let event = CudaEvent {
+            ctx: Arc::clone(self),
+            raw: ev,
+        };
+        check(
+            "cuEventRecord",
+            (self.drv.cuEventRecord)(event.raw, raw_stream),
+        )?;
+        Ok(event)
+    }
+
+    /// Validates that `dptr` is a real CUDA device pointer owned by this device ordinal
+    /// and that `dptr + bytes` does not overflow.
+    pub fn validate_device_ptr(&self, dptr: CuDevicePtr, bytes: usize) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dptr == 0 {
+            return Err(CudaError::InvalidArg("CUDA device pointer is null".into()));
+        }
+        if dptr.checked_add(bytes as u64).is_none() {
+            return Err(CudaError::InvalidArg(format!(
+                "CUDA device pointer range overflow ({dptr:#x} + {bytes})"
+            )));
+        }
+        let _guard = ContextGuard::enter(self)?;
+        let mut mem_type: c_uint = 0;
+        check("cuPointerGetAttribute(MEMORY_TYPE)", unsafe {
+            (self.drv.cuPointerGetAttribute)(
+                &mut mem_type as *mut c_uint as *mut c_void,
+                CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                dptr,
+            )
+        })?;
+        if mem_type != CU_MEMORYTYPE_DEVICE {
+            return Err(CudaError::InvalidArg(format!(
+                "pointer {dptr:#x} is not CUDA device memory (memory_type={mem_type})"
+            )));
+        }
+        let mut dev_ord: c_int = -1;
+        check("cuPointerGetAttribute(DEVICE_ORDINAL)", unsafe {
+            (self.drv.cuPointerGetAttribute)(
+                &mut dev_ord as *mut c_int as *mut c_void,
+                CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+                dptr,
+            )
+        })?;
+        if dev_ord != self.ordinal {
+            return Err(CudaError::InvalidArg(format!(
+                "pointer {dptr:#x} belongs to cuda:{dev_ord}, expected cuda:{}",
+                self.ordinal
+            )));
+        }
+        Ok(())
+    }
+
+    /// Allocates device memory asynchronously on `stream` via `cuMemAllocAsync` when supported,
+    /// falling back to `cuMemAlloc_v2` on older drivers (<11.2).
+    pub fn alloc_device_async(
+        self: &Arc<Self>,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<DeviceBuffer, CudaError> {
+        if bytes == 0 {
+            return Err(CudaError::ZeroSize);
+        }
+        if self.ctx != stream.ctx.ctx {
+            return Err(CudaError::ContextMismatch);
+        }
+        if let (Some(alloc_fn), Some(_free_fn)) = (self.drv.cuMemAllocAsync, self.drv.cuMemFreeAsync)
+        {
+            let _guard = ContextGuard::enter(self)?;
+            let mut dptr: CuDevicePtr = 0;
+            if unsafe { alloc_fn(&mut dptr, bytes, stream.raw) } == CUDA_SUCCESS && dptr != 0 {
+                return Ok(DeviceBuffer {
+                    ctx: Arc::clone(self),
+                    dptr,
+                    len: bytes,
+                    allocated_async: true,
+                });
+            }
+        }
+        self.alloc_device(bytes)
+    }
+
     pub fn alloc_device(self: &Arc<Self>, bytes: usize) -> Result<DeviceBuffer, CudaError> {
         if bytes == 0 {
             return Err(CudaError::ZeroSize);
@@ -649,6 +878,7 @@ impl CudaContextHandle {
             ctx: Arc::clone(self),
             dptr,
             len: bytes,
+            allocated_async: false,
         })
     }
 
@@ -657,15 +887,43 @@ impl CudaContextHandle {
         let validated = validate_module_image(image)?;
         let _guard = ContextGuard::enter(self)?;
         let mut module: CuModule = ptr::null_mut();
-        check("cuModuleLoadDataEx", unsafe {
+        let mut err_buf = [0u8; 4096];
+        let mut err_size = err_buf.len();
+        let mut opts: [c_int; 2] = [CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES];
+        let mut opt_vals: [*mut c_void; 2] = [
+            err_buf.as_mut_ptr() as *mut c_void,
+            err_size as *mut c_void,
+        ];
+        let rc = unsafe {
             (self.drv.cuModuleLoadDataEx)(
                 &mut module,
                 validated.as_ptr(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
+                opts.len() as c_uint,
+                opts.as_mut_ptr(),
+                opt_vals.as_mut_ptr(),
             )
-        })?;
+        };
+        if rc != CUDA_SUCCESS {
+            err_size = (opt_vals[1] as usize).min(err_buf.len());
+            let detail = if err_size > 0 {
+                let raw = &err_buf[..err_size];
+                let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                String::from_utf8_lossy(&raw[..nul_pos]).trim().to_string()
+            } else {
+                String::new()
+            };
+            if !detail.is_empty() {
+                return Err(CudaError::ApiDetail {
+                    op: "cuModuleLoadDataEx",
+                    code: rc,
+                    detail,
+                });
+            }
+            return Err(CudaError::Api {
+                op: "cuModuleLoadDataEx",
+                code: rc,
+            });
+        }
         Ok(CudaModule {
             inner: Arc::new(CudaModuleInner {
                 ctx: Arc::clone(self),
@@ -766,7 +1024,8 @@ impl CudaFunction {
 
 impl Drop for CudaContextHandle {
     fn drop(&mut self) {
-        let _guard = ContextGuard::enter(self);
+        // BUG-02: `cuDevicePrimaryCtxRelease_v2` is device-scoped and must NOT push `self.ctx`
+        // onto the caller's thread context stack prior to releasing it.
         let _ = unsafe { (self.drv.cuDevicePrimaryCtxRelease_v2)(self.device) };
     }
 }
@@ -801,7 +1060,8 @@ impl CudaStream {
         src: &PinnedBuffer,
         bytes: usize,
     ) -> Result<(), CudaError> {
-        if self.ctx.ctx != dst.ctx.ctx || self.ctx.ctx != src.ctx.ctx {
+        // PinnedBuffer is allocated with CU_MEMHOSTALLOC_PORTABLE (valid across all CUDA contexts).
+        if self.ctx.ctx != dst.ctx.ctx {
             return Err(CudaError::ContextMismatch);
         }
         if bytes > dst.len || bytes > src.len {
@@ -834,7 +1094,8 @@ impl CudaStream {
         src: &DeviceBuffer,
         bytes: usize,
     ) -> Result<(), CudaError> {
-        if self.ctx.ctx != dst.ctx.ctx || self.ctx.ctx != src.ctx.ctx {
+        // PinnedBuffer is allocated with CU_MEMHOSTALLOC_PORTABLE (valid across all CUDA contexts).
+        if self.ctx.ctx != src.ctx.ctx {
             return Err(CudaError::ContextMismatch);
         }
         if bytes > dst.len || bytes > src.len {
@@ -866,13 +1127,23 @@ impl CudaStream {
         src_dptr: CuDevicePtr,
         bytes: usize,
     ) -> Result<(), CudaError> {
-        if self.ctx.ctx != dst.ctx.ctx {
-            return Err(CudaError::ContextMismatch);
-        }
         if bytes > dst.len {
             return Err(CudaError::InvalidArg(format!(
                 "copy_raw_dtoh_async bytes ({bytes}) exceeds dst length ({})",
                 dst.len
+            )));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if src_dptr == 0 {
+            return Err(CudaError::InvalidArg(
+                "copy_raw_dtoh_async src_dptr must be non-null when bytes > 0".into(),
+            ));
+        }
+        if src_dptr.checked_add(bytes as u64).is_none() {
+            return Err(CudaError::InvalidArg(format!(
+                "copy_raw_dtoh_async src_dptr range overflow ({src_dptr:#x} + {bytes})"
             )));
         }
         let _guard = ContextGuard::enter(&self.ctx)?;
@@ -880,6 +1151,17 @@ impl CudaStream {
             "cuMemcpyDtoHAsync_v2",
             (self.ctx.drv.cuMemcpyDtoHAsync_v2)(dst.ptr as *mut c_void, src_dptr, bytes, self.raw),
         )
+    }
+
+    /// Makes all future work submitted to `self` wait GPU-side for `event` without blocking the host CPU.
+    pub fn wait_event(&self, event: &CudaEvent) -> Result<(), CudaError> {
+        if self.ctx.ctx != event.ctx.ctx {
+            return Err(CudaError::ContextMismatch);
+        }
+        let _guard = ContextGuard::enter(&self.ctx)?;
+        check("cuStreamWaitEvent", unsafe {
+            (self.ctx.drv.cuStreamWaitEvent)(self.raw, event.raw, 0)
+        })
     }
 
     pub fn record_event(&self) -> Result<CudaEvent, CudaError> {
@@ -929,6 +1211,22 @@ impl CudaEvent {
         check("cuEventSynchronize", unsafe {
             (self.ctx.drv.cuEventSynchronize)(self.raw)
         })
+    }
+
+    /// Non-blocking check whether all work prior to this event has completed on the GPU.
+    pub fn is_ready(&self) -> Result<bool, CudaError> {
+        let _guard = ContextGuard::enter(&self.ctx)?;
+        let rc = unsafe { (self.ctx.drv.cuEventQuery)(self.raw) };
+        if rc == CUDA_SUCCESS {
+            Ok(true)
+        } else if rc == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            Err(CudaError::Api {
+                op: "cuEventQuery",
+                code: rc,
+            })
+        }
     }
 }
 
@@ -983,6 +1281,7 @@ pub struct DeviceBuffer {
     ctx: Arc<CudaContextHandle>,
     dptr: CuDevicePtr,
     len: usize,
+    allocated_async: bool,
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -1009,6 +1308,13 @@ impl DeviceBuffer {
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if let Ok(_guard) = ContextGuard::enter(&self.ctx) {
+            if self.allocated_async {
+                if let Some(free_async) = self.ctx.drv.cuMemFreeAsync {
+                    if unsafe { free_async(self.dptr, ptr::null_mut()) } == CUDA_SUCCESS {
+                        return;
+                    }
+                }
+            }
             let _ = unsafe { (self.ctx.drv.cuMemFree_v2)(self.dptr) };
         }
     }

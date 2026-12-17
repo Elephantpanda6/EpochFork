@@ -33,9 +33,7 @@ pub trait ShardIo: Send + Sync {
 #[cfg(windows)]
 mod win_iocp {
     use super::{IoError, ShardIo};
-    use std::ffi::OsStr;
     use std::marker::PhantomData;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr;
     use windows_sys::Win32::Foundation::{
@@ -274,10 +272,7 @@ mod win_iocp {
 
     impl WindowsIocpFile {
         pub fn open(path: &Path) -> Result<Self, IoError> {
-            let wide: Vec<u16> = OsStr::new(path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide: Vec<u16> = epochfork_core::fs_atomic::to_windows_wide_path(path);
             // SAFETY: Null-terminated UTF-16 path passed to `CreateFileW`.
             let handle = unsafe {
                 CreateFileW(
@@ -314,9 +309,6 @@ mod win_iocp {
         }
 
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            if buf.is_empty() {
-                return Ok(());
-            }
             if offset
                 .checked_add(buf.len() as u64)
                 .map_or(true, |end| end > self.file_len)
@@ -326,6 +318,9 @@ mod win_iocp {
                     len: buf.len(),
                     file_len: self.file_len,
                 });
+            }
+            if buf.is_empty() {
+                return Ok(());
             }
 
             let mut state = SingleReadState {
@@ -566,9 +561,6 @@ mod posix_io {
         }
 
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            if buf.is_empty() {
-                return Ok(());
-            }
             if offset
                 .checked_add(buf.len() as u64)
                 .map_or(true, |end| end > self.file_len)
@@ -578,6 +570,9 @@ mod posix_io {
                     len: buf.len(),
                     file_len: self.file_len,
                 });
+            }
+            if buf.is_empty() {
+                return Ok(());
             }
             self.file.read_exact_at(buf, offset).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {

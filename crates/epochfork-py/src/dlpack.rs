@@ -2,10 +2,29 @@
 //! directly to PyTorch via `torch.from_dlpack(...)` with safe reference-counted lifetimes.
 
 use epochfork_cuda::DeviceBuffer;
+use pyo3::exceptions::PyValueError;
 use pyo3::ffi;
 use pyo3::prelude::*;
 use std::ffi::{c_void, CStr};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
+
+/// Dedicated background worker for freeing `Arc<DeviceBuffer>` asynchronously outside
+/// the Python GIL so `dlpack_deleter` never triggers synchronous `cuMemFree_v2` stalls
+/// under the GIL or during CUDA Graph capture.
+fn cuda_async_free_tx() -> &'static mpsc::Sender<Arc<DeviceBuffer>> {
+    static TX: OnceLock<mpsc::Sender<Arc<DeviceBuffer>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Arc<DeviceBuffer>>();
+        let _ = std::thread::Builder::new()
+            .name("epochfork-cuda-free".into())
+            .spawn(move || {
+                while let Ok(buf) = rx.recv() {
+                    drop(buf);
+                }
+            });
+        tx
+    })
+}
 
 pub const K_DL_CPU: i32 = 1;
 pub const K_DL_CUDA: i32 = 2;
@@ -91,13 +110,21 @@ impl BackingBuffer {
 }
 
 struct ManagedContext {
-    _backing: BackingBuffer,
+    backing: Option<BackingBuffer>,
     shape: *mut [i64],
     strides: *mut [i64],
 }
 
 impl Drop for ManagedContext {
     fn drop(&mut self) {
+        if let Some(BackingBuffer::Cuda(dev)) = self.backing.take() {
+            // Offload final GPU buffer drop off the GIL-holding deleter thread.
+            if Arc::strong_count(&dev) == 1 {
+                let _ = cuda_async_free_tx().send(dev);
+            } else {
+                drop(dev);
+            }
+        }
         // SAFETY: `shape` and `strides` were allocated via `Box::into_raw` in `__dlpack__`
         // and are exclusively owned by `ManagedContext` until `dlpack_deleter` frees it.
         unsafe {
@@ -112,30 +139,34 @@ impl Drop for ManagedContext {
 }
 
 unsafe extern "C" fn dlpack_deleter(managed: *mut DLManagedTensor) {
-    if managed.is_null() {
-        return;
-    }
-    let boxed = Box::from_raw(managed);
-    if !boxed.manager_ctx.is_null() {
-        let _ = Box::from_raw(boxed.manager_ctx as *mut ManagedContext);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if managed.is_null() {
+            return;
+        }
+        let boxed = Box::from_raw(managed);
+        if !boxed.manager_ctx.is_null() {
+            let _ = Box::from_raw(boxed.manager_ctx as *mut ManagedContext);
+        }
+    }));
 }
 
 unsafe extern "C" fn capsule_destructor(capsule: *mut ffi::PyObject) {
-    // Only invoke deleter if PyTorch did NOT consume the capsule (PyTorch renames it to "used_dltensor").
-    let name_ptr = ffi::PyCapsule_GetName(capsule);
-    if !name_ptr.is_null() {
-        let name = CStr::from_ptr(name_ptr);
-        if name.to_bytes() == b"dltensor" {
-            let ptr = ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr());
-            if !ptr.is_null() {
-                let managed = ptr as *mut DLManagedTensor;
-                if let Some(del) = (*managed).deleter {
-                    del(managed);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Only invoke deleter if PyTorch did NOT consume the capsule (PyTorch renames it to "used_dltensor").
+        let name_ptr = ffi::PyCapsule_GetName(capsule);
+        if !name_ptr.is_null() {
+            let name = CStr::from_ptr(name_ptr);
+            if name.to_bytes() == b"dltensor" {
+                let ptr = ffi::PyCapsule_GetPointer(capsule, c"dltensor".as_ptr());
+                if !ptr.is_null() {
+                    let managed = ptr as *mut DLManagedTensor;
+                    if let Some(del) = (*managed).deleter {
+                        del(managed);
+                    }
                 }
             }
         }
-    }
+    }));
 }
 
 #[pyclass(name = "DlpackBuffer")]
@@ -239,13 +270,29 @@ impl PyDlpackBuffer {
         (self.device.device_type, self.device.device_id)
     }
 
-    #[pyo3(signature = (*, stream = None))]
+    #[pyo3(signature = (*, stream = None, max_version = None, dl_device = None, copy = None))]
     pub fn __dlpack__<'py>(
         &self,
         py: Python<'py>,
         stream: Option<PyObject>,
+        max_version: Option<(i32, i32)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let _ = stream; // Our copy stream event is already synchronized prior to handing out the batch.
+        let _ = (stream, max_version); // Producer copy stream event is synchronized prior to handoff.
+        if let Some((req_type, req_id)) = dl_device {
+            if req_type != self.device.device_type || req_id != self.device.device_id {
+                return Err(PyValueError::new_err(format!(
+                    "EpochFork DlpackBuffer does not support cross-device dl_device transfer (have ({}, {}), requested ({req_type}, {req_id}))",
+                    self.device.device_type, self.device.device_id
+                )));
+            }
+        }
+        if copy == Some(true) {
+            return Err(PyValueError::new_err(
+                "EpochFork DlpackBuffer only supports zero-copy export (copy=True unsupported)",
+            ));
+        }
         let backing_clone = match &self.backing {
             BackingBuffer::CpuI64(a) => BackingBuffer::CpuI64(Arc::clone(a)),
             BackingBuffer::CpuI32(a) => BackingBuffer::CpuI32(Arc::clone(a)),
@@ -259,7 +306,7 @@ impl PyDlpackBuffer {
         let strides_ptr = strides_raw as *mut i64;
 
         let ctx = Box::new(ManagedContext {
-            _backing: backing_clone,
+            backing: Some(backing_clone),
             shape: shape_raw,
             strides: strides_raw,
         });

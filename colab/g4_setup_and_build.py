@@ -6,6 +6,7 @@ Does NOT touch /tmp/models/ or running llama-server VRAM.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -94,7 +95,8 @@ def ensure_zig_0171() -> Path:
         if entry:
             if "tarball" in entry:
                 urls.append(entry["tarball"])
-            if "shasum" in entry:
+            # Never overwrite an explicit user-pinned EPFK_ZIG_0171_SHA256 with index.json!
+            if expected_sha256 is None and "shasum" in entry:
                 expected_sha256 = entry["shasum"]
     except Exception as exc:
         print(f"WARN: ziglang index fetch failed ({exc}), checking fallback SHA-256", flush=True)
@@ -135,11 +137,29 @@ def ensure_zig_0171() -> Path:
     return bins[0]
 
 
-def ensure_rust(env: dict[str, str]) -> Path:
+def ensure_rust(env: dict[str, str], *, allow_unverified_rustup: bool = False) -> Path:
     cargo_bin = CARGO_HOME / "bin" / "cargo"
     if cargo_bin.is_file():
         print(f"Cargo already installed: {cargo_bin}", flush=True)
         return CARGO_HOME / "bin"
+
+    expected_sha256 = os.environ.get("EPFK_RUSTUP_SHA256")
+    allow_env = os.environ.get("EPFK_ALLOW_UNVERIFIED_RUSTUP", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if not expected_sha256:
+        if not (allow_unverified_rustup or allow_env):
+            raise RuntimeError(
+                "Refusing to execute unverified https://sh.rustup.rs without EPFK_RUSTUP_SHA256. "
+                "Set EPFK_RUSTUP_SHA256=<sha256> or pass --allow-unverified-rustup / "
+                "EPFK_ALLOW_UNVERIFIED_RUSTUP=1 to override."
+            )
+        print(
+            "WARN: Downloading rustup-init.sh without SHA-256 verification (explicit override enabled)",
+            flush=True,
+        )
 
     CARGO_HOME.mkdir(parents=True, exist_ok=True)
     RUSTUP_HOME.mkdir(parents=True, exist_ok=True)
@@ -147,7 +167,7 @@ def ensure_rust(env: dict[str, str]) -> Path:
     download_verified(
         "https://sh.rustup.rs",
         rustup_sh,
-        expected_sha256=os.environ.get("EPFK_RUSTUP_SHA256"),
+        expected_sha256=expected_sha256,
         timeout=DOWNLOAD_TIMEOUT_S,
     )
     run(["sh", str(rustup_sh), "-y", "--profile", "minimal", "--no-modify-path"], env=env)
@@ -156,6 +176,14 @@ def ensure_rust(env: dict[str, str]) -> Path:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Setup and build EpochFork on Colab G4")
+    parser.add_argument(
+        "--allow-unverified-rustup",
+        action="store_true",
+        help="Allow downloading rustup-init.sh when EPFK_RUSTUP_SHA256 is unset",
+    )
+    args = parser.parse_args()
+
     if not TAR_SRC.is_file():
         raise FileNotFoundError(f"Missing uploaded tarball: {TAR_SRC}")
 
@@ -187,7 +215,7 @@ def main() -> None:
     env["CARGO_HOME"] = str(CARGO_HOME)
     env["RUSTUP_HOME"] = str(RUSTUP_HOME)
     zig_bin = ensure_zig_0171()
-    cargo_bin_dir = ensure_rust(env)
+    cargo_bin_dir = ensure_rust(env, allow_unverified_rustup=args.allow_unverified_rustup)
     env["ZIG"] = str(zig_bin)
     env["PATH"] = f"{zig_bin.parent}:{cargo_bin_dir}:{env.get('PATH', '')}"
 
@@ -241,6 +269,11 @@ def main() -> None:
         ],
         env=env,
     )
+
+    # 6. Run full Python regression & E2E test suite on Linux AVX-512 + Blackwell!
+    if importlib.util.find_spec("pytest") is None:
+        run([sys.executable, "-m", "pip", "install", "-q", "pytest"], env=env)
+    run([sys.executable, "-m", "pytest", "tests/python", "-v"], cwd=WORK, env=env)
     print("G4_SETUP_AND_BUILD_OK", flush=True)
 
 

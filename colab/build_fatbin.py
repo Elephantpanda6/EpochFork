@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "kernels" / "cuda" / "src" / "pack_unpack.cu"
 OUT = REPO_ROOT / "kernels" / "cuda" / "epochfork_kernels.fatbin"
+MANIFEST = REPO_ROOT / "kernels" / "cuda" / "fatbin.manifest.json"
 
 
 def parse_nvcc_version(ver_out: str) -> tuple[int, int]:
@@ -52,7 +54,7 @@ def main() -> None:
     gencodes = build_gencodes(cuda_version)
 
     tmp_out = OUT.with_name(f".{OUT.name}.{os.getpid()}.tmp")
-    cmd = ["nvcc", "--fatbin", "-O3", "--use_fast_math", *gencodes, str(SRC), "-o", str(tmp_out)]
+    cmd = ["nvcc", "--fatbin", "-O3", *gencodes, str(SRC), "-o", str(tmp_out)]
     print("Running:", " ".join(cmd))
     try:
         subprocess.run(cmd, check=True)
@@ -61,10 +63,28 @@ def main() -> None:
         tmp_out.unlink(missing_ok=True)
         raise
 
-    with open(OUT, "rb") as f:
-        data = f.read()
+    src_digest = hashlib.sha256(SRC.read_bytes()).hexdigest()
+    data = OUT.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    print(f"FATBIN_OK path={OUT} bytes={len(data)} sha256={digest}")
+
+    manifest_obj = {
+        "source_file": "kernels/cuda/src/pack_unpack.cu",
+        "fatbin_file": "kernels/cuda/epochfork_kernels.fatbin",
+        "source_sha256": src_digest,
+        "fatbin_sha256": digest,
+        "fatbin_bytes": len(data),
+        "cuda_version": f"{cuda_version[0]}.{cuda_version[1]}",
+        "gencodes": [g for g in gencodes if g != "-gencode"],
+    }
+    tmp_manifest = MANIFEST.with_name(f".{MANIFEST.name}.{os.getpid()}.tmp")
+    try:
+        tmp_manifest.write_text(json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, MANIFEST)
+    except Exception:
+        tmp_manifest.unlink(missing_ok=True)
+        raise
+
+    print(f"FATBIN_OK path={OUT} bytes={len(data)} sha256={digest} src_sha256={src_digest}")
 
 
 if __name__ == "__main__":

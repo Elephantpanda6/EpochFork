@@ -1,6 +1,7 @@
 pub mod cursor;
 pub mod feistel;
 pub mod ffi;
+pub mod file_lock;
 pub mod fs_atomic;
 pub mod path_safety;
 
@@ -11,6 +12,7 @@ pub use ffi::{
     delta_encode_fp32, minhash_tokens, ngram_hashes, pack_bfd, CpuFeatures, KernelError,
     FEAT_AVX2, FEAT_AVX512, FEAT_SSE42,
 };
+pub use file_lock::FileLock;
 pub use fs_atomic::{atomic_replace, atomic_write_bytes, unique_temp_path};
 pub use path_safety::{
     is_windows_reserved_name, validate_path_component, validate_rel_path, validate_shard_id,
@@ -172,6 +174,72 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // Wave 0A (BUG-12): temp filename stays <= 64 bytes even for a 240-byte dest filename
+        let long_name = format!("{}.cbor", "a".repeat(235));
+        let long_dest = dir.join(&long_name);
+        let tmp = unique_temp_path(&long_dest, "very_long_tag_name");
+        let tmp_fname = tmp.file_name().unwrap().to_string_lossy();
+        assert!(
+            tmp_fname.len() <= 64,
+            "temp filename too long ({}): {tmp_fname}",
+            tmp_fname.len()
+        );
+        // Two consecutive unique_temp_path calls must differ
+        let tmp2 = unique_temp_path(&long_dest, "very_long_tag_name");
+        assert_ne!(tmp, tmp2);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_exclusive_contention_and_release() {
+        let dir = std::env::temp_dir().join(format!("epfk_core_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join(".writer.lock");
+
+        let guard = FileLock::acquire_exclusive(&lock_path).unwrap();
+        // Contending non-blocking acquisition must return Ok(None) while held
+        let contended = FileLock::try_acquire_exclusive(&lock_path).unwrap();
+        assert!(contended.is_none(), "expected exclusive lock contention");
+        drop(guard);
+
+        // After drop, non-blocking acquisition must succeed
+        let reacquired = FileLock::try_acquire_exclusive(&lock_path).unwrap();
+        assert!(reacquired.is_some(), "expected lock acquisition after drop");
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_v1_backward_compat_without_window_and_seq_len() {
+        #[derive(serde::Serialize)]
+        struct LegacyV1Cursor {
+            view_hash: [u8; 32],
+            epoch: u32,
+            doc_cursor: u64,
+            intra_doc_offset: u32,
+            seed: u64,
+            mix_version: u32,
+            global_tokens_seen: u64,
+            global_batches_seen: u64,
+        }
+        let legacy = LegacyV1Cursor {
+            view_hash: [7u8; 32],
+            epoch: 1,
+            doc_cursor: 42,
+            intra_doc_offset: 3,
+            seed: 99,
+            mix_version: 0,
+            global_tokens_seen: 1000,
+            global_batches_seen: 5,
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&legacy, &mut bytes).unwrap();
+        let decoded = StreamCursor::from_cbor(&bytes).unwrap();
+        assert_eq!(decoded.doc_cursor, 42);
+        assert_eq!(decoded.pack_window_docs, None);
+        assert_eq!(decoded.seq_len, None);
     }
 }

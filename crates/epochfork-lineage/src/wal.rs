@@ -2,7 +2,7 @@
 //! with CRC32C frame protection and crash-safe torn-tail recovery.
 
 use blake3::Hasher;
-use epochfork_core::crc32c;
+use epochfork_core::{crc32c, FileLock};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
@@ -236,17 +236,8 @@ fn read_wal_detailed(path: &Path) -> Result<(WalReadResult, bool), WalError> {
             );
             let actual_crc = crc32c(0, payload);
             if actual_crc != expected_crc {
-                if frame_end == total_len {
-                    return Ok((
-                        WalReadResult {
-                            records,
-                            valid_bytes: offset as u64,
-                            torn_tail_bytes: remaining as u64,
-                            head_hash: expected_prev,
-                        },
-                        true,
-                    ));
-                }
+                // BUG-11: Intact frame length (`frame_end == total_len`) with mismatched payload
+                // CRC32C is bitrot/tampering and MUST fail closed rather than silently truncating!
                 return Err(WalError::CorruptInterior {
                     index: records.len(),
                     reason: format!(
@@ -394,6 +385,7 @@ pub struct LineageWalWriter {
     valid_bytes: u64,
     is_v2: bool,
     poisoned: bool,
+    _lock: FileLock,
 }
 
 impl LineageWalWriter {
@@ -404,10 +396,19 @@ impl LineageWalWriter {
                 fs::create_dir_all(parent)?;
             }
         }
+        let lock_path = path.with_extension("epwal.lock");
+        let lock = FileLock::acquire_exclusive(&lock_path)?;
 
         let (parsed, existing_is_v2) = read_wal_detailed(&path)?;
         if parsed.torn_tail_bytes > 0 {
-            // Crash recovery: truncate torn tail cleanly before appending new records
+            // Quarantine torn tail bytes for forensic audit before truncating cleanly (BUG-11).
+            if let Ok(full) = fs::read(&path) {
+                let start = (parsed.valid_bytes as usize).min(full.len());
+                if start < full.len() {
+                    let bak_path = path.with_extension("epwal.torn.bak");
+                    let _ = fs::write(&bak_path, &full[start..]);
+                }
+            }
             let f = OpenOptions::new().write(true).open(&path)?;
             f.set_len(parsed.valid_bytes)?;
             f.sync_all()?;
@@ -433,6 +434,15 @@ impl LineageWalWriter {
                 return Err(WalError::Io(err));
             }
             file.sync_all()?;
+            #[cfg(not(windows))]
+            {
+                let parent = match path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                let dir = File::open(parent)?;
+                dir.sync_all()?;
+            }
             (true, WAL_V2_MAGIC.len() as u64)
         } else {
             // Preserve version of existing non-empty WAL so mixed-version files never occur
@@ -447,6 +457,7 @@ impl LineageWalWriter {
             valid_bytes,
             is_v2,
             poisoned: false,
+            _lock: lock,
         })
     }
 
@@ -467,6 +478,16 @@ impl LineageWalWriter {
             return Err(WalError::CorruptInterior {
                 index: self.count,
                 reason: "WAL writer is poisoned after an unrecoverable partial write".into(),
+            });
+        }
+        if rec.doc_ids.len() != rec.doc_token_counts.len() {
+            return Err(WalError::CorruptInterior {
+                index: self.count,
+                reason: format!(
+                    "doc_ids.len() ({}) != doc_token_counts.len() ({})",
+                    rec.doc_ids.len(),
+                    rec.doc_token_counts.len()
+                ),
             });
         }
 
@@ -550,8 +571,10 @@ impl LineageWalWriter {
                 reason: "WAL writer is poisoned after an unrecoverable partial write".into(),
             });
         }
-        self.file.flush()?;
-        self.file.sync_data()?;
+        if let Err(e) = self.file.flush().and_then(|_| self.file.sync_data()) {
+            self.poisoned = true;
+            return Err(WalError::Io(e));
+        }
         Ok(())
     }
 }

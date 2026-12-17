@@ -126,12 +126,13 @@ fn main() {
     let (zig_target, is_windows, pic) = match (target_os.as_str(), target_env.as_str()) {
         ("windows", "msvc") => ("x86_64-windows-msvc", true, false),
         ("windows", "gnu") => ("x86_64-windows-gnu", true, false),
+        ("linux", "musl") => ("x86_64-linux-musl", false, true),
         ("linux", _) => ("x86_64-linux-gnu", false, true),
         other => panic!("unsupported EpochFork target: {other:?}"),
     };
 
-    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let opt_flag = if profile == "release" {
+    let opt_level = env::var("OPT_LEVEL").unwrap_or_else(|_| "0".to_string());
+    let opt_flag = if matches!(opt_level.as_str(), "2" | "3" | "s" | "z") {
         "-OReleaseFast"
     } else {
         "-OReleaseSafe"

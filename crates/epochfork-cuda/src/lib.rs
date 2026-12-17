@@ -188,7 +188,19 @@ mod tests {
         // 4. Invalid PTX must return a clean driver error without reading past buffer bounds.
         let bad_ptx = b"this is not valid PTX syntax";
         let ptx_err = ctx.load_module_data(bad_ptx).err().unwrap();
-        assert!(matches!(ptx_err, CudaError::Api { op: "cuModuleLoadDataEx", .. }), "got {ptx_err:?}");
+        assert!(
+            matches!(
+                ptx_err,
+                CudaError::Api {
+                    op: "cuModuleLoadDataEx",
+                    ..
+                } | CudaError::ApiDetail {
+                    op: "cuModuleLoadDataEx",
+                    ..
+                }
+            ),
+            "got {ptx_err:?}"
+        );
     }
 
     #[test]
@@ -407,5 +419,91 @@ mod tests {
         }
         .unwrap_err();
         assert!(matches!(err2, CudaError::InvalidArg(_)), "got {err2:?}");
+
+        // n_docs > i32::MAX MUST fail with InvalidArg! (BUG-14)
+        let err3 = unsafe {
+            kernels.build_varlen_positions(
+                &stream,
+                d_cu.device_ptr(),
+                (i32::MAX as u32) + 1,
+                d_pos.device_ptr(),
+                d_slots.device_ptr(),
+                16,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err3, CudaError::InvalidArg(_)), "got {err3:?}");
+    }
+
+    #[test]
+    fn wave0b_validate_module_image_rejects_16b_fatbin_entry_and_truncated_elf64_sections() {
+        // 16-byte fatbin entry header must be rejected (FATBIN_ENTRY_HEADER_MIN_SIZE = 64)
+        let mut tiny_entry = vec![0u8; 32];
+        tiny_entry[0..4].copy_from_slice(&0xBA55_ED50u32.to_le_bytes());
+        tiny_entry[4..6].copy_from_slice(&1u16.to_le_bytes());
+        tiny_entry[6..8].copy_from_slice(&16u16.to_le_bytes());
+        tiny_entry[8..16].copy_from_slice(&16u64.to_le_bytes());
+        tiny_entry[20..24].copy_from_slice(&16u32.to_le_bytes()); // entry_hdr_size = 16 < 64
+        assert!(matches!(
+            validate_module_image(&tiny_entry),
+            Err(CudaError::InvalidArg(_))
+        ));
+
+        // 64-byte ELF64 claiming a section header table past EOF must be rejected
+        let mut bad_elf = vec![0u8; 64];
+        bad_elf[0..4].copy_from_slice(b"\x7fELF");
+        bad_elf[4] = 2; // ELFCLASS64
+        bad_elf[5] = 1; // ELFDATA2LSB
+        bad_elf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff = 64
+        bad_elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize = 64
+        bad_elf[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum = 2 -> end 192 > 64
+        assert!(matches!(
+            validate_module_image(&bad_elf),
+            Err(CudaError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn wave0b_stream_wait_event_validate_ptr_and_raw_dtoh_guards() {
+        if require_gpu().is_none() {
+            return;
+        }
+        let ctx = CudaContextHandle::retain_primary(0).unwrap();
+        let s1 = ctx.create_stream().unwrap();
+        let s2 = ctx.create_stream().unwrap();
+        let mut pinned = ctx.alloc_pinned(64).unwrap();
+        let dev = ctx.alloc_device(64).unwrap();
+
+        // Valid device pointer passes; null/bogus pointer fails
+        ctx.validate_device_ptr(dev.device_ptr(), 64).unwrap();
+        assert!(ctx.validate_device_ptr(0, 64).is_err());
+        assert!(ctx.validate_device_ptr(0x1234, 64).is_err());
+
+        // copy_raw_dtoh_async rejects null src_dptr and range overflow
+        assert!(matches!(
+            unsafe { s1.copy_raw_dtoh_async(&mut pinned, 0, 16) },
+            Err(CudaError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            unsafe { s1.copy_raw_dtoh_async(&mut pinned, u64::MAX - 4, 16) },
+            Err(CudaError::InvalidArg(_))
+        ));
+
+        // GPU-side cuStreamWaitEvent between streams succeeds and event becomes ready
+        pinned.as_mut_slice().fill(0x5A);
+        unsafe { s1.copy_htod_async(&dev, &pinned, 64).unwrap() };
+        let ev = s1.record_event().unwrap();
+        s2.wait_event(&ev).unwrap();
+        let mut out = ctx.alloc_pinned(64).unwrap();
+        unsafe { s2.copy_dtoh_async(&mut out, &dev, 64).unwrap() };
+        s2.synchronize().unwrap();
+        assert!(ev.is_ready().unwrap());
+        assert_eq!(out.as_slice(), &[0x5A; 64]);
+
+        // Dropping a second retained handle must NOT corrupt the current context
+        let ctx2 = CudaContextHandle::retain_primary(0).unwrap();
+        ctx.bind_current_thread().unwrap();
+        drop(ctx2);
+        s1.synchronize().unwrap();
     }
 }

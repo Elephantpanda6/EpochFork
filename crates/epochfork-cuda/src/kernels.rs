@@ -176,6 +176,12 @@ impl EpochForkGpuKernels {
                 "build_varlen_positions requires n_docs > 0 when total_tokens > 0".to_string(),
             ));
         }
+        if n_docs > i32::MAX as u32 {
+            return Err(CudaError::InvalidArg(format!(
+                "build_varlen_positions n_docs ({n_docs}) exceeds i32::MAX ({})",
+                i32::MAX
+            )));
+        }
         if total_tokens > i32::MAX as u32 {
             return Err(CudaError::InvalidArg(format!(
                 "build_varlen_positions total_tokens ({total_tokens}) exceeds i32::MAX ({})",
@@ -248,7 +254,8 @@ impl EpochForkGpuKernels {
     /// Launches GPU-side Ordered-Float BF16 ZigZag delta + byte-plane split (`out_hi`, `out_lo`).
     ///
     /// # Safety
-    /// All device pointers must be valid for at least `n` elements.
+    /// All device pointers must be valid for at least `n` elements. Output buffers `out_hi_dptr`
+    /// and `out_lo_dptr` must NOT alias each other or either input (`__restrict__` CUDA contract).
     pub unsafe fn delta_encode_bf16_gpu(
         &self,
         stream: &CudaStream,
@@ -265,6 +272,16 @@ impl EpochForkGpuKernels {
         validate_device_ptr("base_dptr", base_dptr, 2)?;
         validate_device_ptr("out_hi_dptr", out_hi_dptr, 1)?;
         validate_device_ptr("out_lo_dptr", out_lo_dptr, 1)?;
+        if out_hi_dptr == out_lo_dptr
+            || out_hi_dptr == cur_dptr
+            || out_hi_dptr == base_dptr
+            || out_lo_dptr == cur_dptr
+            || out_lo_dptr == base_dptr
+        {
+            return Err(CudaError::InvalidArg(
+                "delta_encode_bf16_gpu output pointers must not alias inputs or each other".into(),
+            ));
+        }
         let block = DEFAULT_BLOCK_SIZE;
         let grid = checked_grid_dim_1d(n, block)?;
         let mut params: [*mut c_void; 5] = [
@@ -281,7 +298,8 @@ impl EpochForkGpuKernels {
     /// Inverse GPU-side Ordered-Float BF16 ZigZag delta reconstruction.
     ///
     /// # Safety
-    /// All device pointers must be valid for at least `n` elements.
+    /// All device pointers must be valid for at least `n` elements. `out_cur_dptr` must NOT alias
+    /// `base_dptr`, `in_hi_dptr`, or `in_lo_dptr` (`__restrict__` CUDA contract).
     pub unsafe fn delta_decode_bf16_gpu(
         &self,
         stream: &CudaStream,
@@ -298,6 +316,11 @@ impl EpochForkGpuKernels {
         validate_device_ptr("in_lo_dptr", in_lo_dptr, 1)?;
         validate_device_ptr("base_dptr", base_dptr, 2)?;
         validate_device_ptr("out_cur_dptr", out_cur_dptr, 2)?;
+        if out_cur_dptr == base_dptr || out_cur_dptr == in_hi_dptr || out_cur_dptr == in_lo_dptr {
+            return Err(CudaError::InvalidArg(
+                "delta_decode_bf16_gpu out_cur_dptr must not alias inputs".into(),
+            ));
+        }
         let block = DEFAULT_BLOCK_SIZE;
         let grid = checked_grid_dim_1d(n, block)?;
         let mut params: [*mut c_void; 5] = [

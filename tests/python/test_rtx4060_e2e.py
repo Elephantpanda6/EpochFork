@@ -150,6 +150,7 @@ def test_rtx4060_zero_copy_dlpack_elastic_resume_and_training_step(tmp_path):
             world_size=2,
             seed=1234,
             cursor_bytes=resume_cursor,
+            end_of_epoch="allow_partial",
         )
         for b in rloader:
             assert b.input_ids.data_ptr() == b.input_ids_ptr

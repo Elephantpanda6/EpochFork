@@ -22,6 +22,12 @@ pub struct StreamCursor {
     pub global_tokens_seen: u64,
     /// Total micro-batches yielded globally prior to this cursor.
     pub global_batches_seen: u64,
+    /// Optional packing window size recorded when emitting this cursor (guards mid-window resume).
+    #[serde(default)]
+    pub pack_window_docs: Option<u32>,
+    /// Optional sequence length recorded when emitting this cursor (guards mid-window resume).
+    #[serde(default)]
+    pub seq_len: Option<u32>,
 }
 
 impl StreamCursor {
@@ -35,6 +41,8 @@ impl StreamCursor {
             mix_version: 0,
             global_tokens_seen: 0,
             global_batches_seen: 0,
+            pack_window_docs: None,
+            seq_len: None,
         }
     }
 

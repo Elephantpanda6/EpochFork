@@ -61,7 +61,7 @@ pub export fn epfk_avx512_delta_encode_bf16(
     const plane_lo = out_planes + n;
     var i: usize = 0;
 
-    while (i + 32 <= n) : (i += 32) {
+    while (n - i >= 32) : (i += 32) {
         const vc: Vec32u16 = cur[i..][0..32].*;
         const vb: Vec32u16 = base[i..][0..32].*;
         const diff_u: Vec32u16 = bf16ToOrderedVec(vc) -% bf16ToOrderedVec(vb);
@@ -91,7 +91,7 @@ pub export fn epfk_avx512_delta_decode_bf16(
     const plane_lo = in_planes + n;
     var i: usize = 0;
 
-    while (i + 32 <= n) : (i += 32) {
+    while (n - i >= 32) : (i += 32) {
         const hi: Vec32u16 = @as(@Vector(32, u8), plane_hi[i..][0..32].*);
         const lo: Vec32u16 = @as(@Vector(32, u8), plane_lo[i..][0..32].*);
         const zz: Vec32u16 = (hi << @splat(8)) | lo;
@@ -120,7 +120,7 @@ pub export fn epfk_avx512_delta_encode_fp32(
     const p0 = out_planes + 3 * n;
     var i: usize = 0;
 
-    while (i + 16 <= n) : (i += 16) {
+    while (n - i >= 16) : (i += 16) {
         const vc: Vec16u32 = cur[i..][0..16].*;
         const vb: Vec16u32 = base[i..][0..16].*;
         const diff_u: Vec16u32 = fp32ToOrderedVec(vc) -% fp32ToOrderedVec(vb);
@@ -156,7 +156,7 @@ pub export fn epfk_avx512_delta_decode_fp32(
     const p0 = in_planes + 3 * n;
     var i: usize = 0;
 
-    while (i + 16 <= n) : (i += 16) {
+    while (n - i >= 16) : (i += 16) {
         const b3: Vec16u32 = @as(@Vector(16, u8), p3[i..][0..16].*);
         const b2: Vec16u32 = @as(@Vector(16, u8), p2[i..][0..16].*);
         const b1: Vec16u32 = @as(@Vector(16, u8), p1[i..][0..16].*);

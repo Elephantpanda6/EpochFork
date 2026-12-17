@@ -685,12 +685,13 @@ mod tests {
             (14, 1, vec![6, 7], f64::NAN, 12.0),
             (14, 2, vec![8], 9.0, 55.0),
         ] {
+            let n_dids = dids.len();
             child_wal
                 .append(StepLineageRecord {
                     step,
                     micro_batch: mb,
                     doc_ids: dids,
-                    doc_token_counts: vec![32],
+                    doc_token_counts: vec![32; n_dids],
                     batch_blake3: [mb as u8; 32],
                     loss,
                     grad_norm: gn,
@@ -949,6 +950,124 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_oob, OpsError::Store(_)), "got {err_oob:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave0d_wal_final_record_bitrot_fails_closed_and_same_step_retry_and_watchdog_recovery() {
+        let dir = temp_dir("wave0d_lineage");
+        let wpath = dir.join("bitrot.epwal");
+
+        // 1. WAL v2 intact-length final-record bitrot MUST fail closed (NOT silently truncated, BUG-11)
+        {
+            let mut w = LineageWalWriter::open_or_create(&wpath).unwrap();
+            w.append(StepLineageRecord {
+                step: 0,
+                micro_batch: 0,
+                doc_ids: vec![1, 2],
+                doc_token_counts: vec![16, 16],
+                batch_blake3: [1u8; 32],
+                loss: 2.0,
+                grad_norm: 0.5,
+                lr: 1e-4,
+                tok_per_sec: 100.0,
+                ckpt_step: None,
+                view_hash: [0u8; 32],
+                prev_hash: GENESIS_HASH,
+                record_hash: GENESIS_HASH,
+            })
+            .unwrap();
+            w.sync().unwrap();
+        }
+        let mut raw = std::fs::read(&wpath).unwrap();
+        // Flip a bit in the final record's payload (before the 4-byte trailing CRC32C)
+        let flip_idx = raw.len() - 6;
+        raw[flip_idx] ^= 0x01;
+        std::fs::write(&wpath, &raw).unwrap();
+        assert!(matches!(
+            read_wal(&wpath),
+            Err(WalError::CorruptInterior { index: 0, .. })
+        ));
+
+        // 2. SpikeWatchdog detects spikes under clip_grad_norm_(1.0) AND recovers from regime shifts (BUG-18)
+        let mut wd = SpikeWatchdog::new(16, 6, 4.0);
+        for s in 0..8u64 {
+            assert!(wd.observe(s, 2.0, 0.20, &[s]).is_none());
+        }
+        // Grad spike to 0.95 (below 1.0 clip!) must NOW be caught (previously unreachable due to 0.25 floor!)
+        assert!(wd.observe(8, 2.0, 0.95, &[8]).is_some());
+        // Sustained legitimate regime shift (e.g. new LR phase at loss=5.0) must eventually adapt instead of locking out forever
+        let mut recovered = false;
+        for s in 9..45u64 {
+            if wd.observe(s, 5.0, 0.20, &[s]).is_none() {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "SpikeWatchdog permanently locked out on legitimate regime shift");
+
+        // 3. Same-step retry (step=5, mb=0 stale -> step=5, mb=0 fresh) isolates only fresh doc_ids (BUG-18)
+        let store_root = dir.join("store");
+        let ckpt_root = dir.join("ckpts");
+        let store = DatasetStore::open_or_create(&store_root).unwrap();
+        let docs: Vec<(Vec<u32>, DocMeta)> = (0..10u32)
+            .map(|i| {
+                (
+                    vec![i + 1, i + 2, i + 3, i + 4],
+                    DocMeta { domain_id: 0, quality_score: 1.0, source_hash: i as u64 },
+                )
+            })
+            .collect();
+        store.ingest_tokens("v1", &docs, &IngestOptions { dedup_minhash: false, ..Default::default() }).unwrap();
+        let vh = store.load_view_manifest("v1").unwrap().view_hash;
+        {
+            let mut ckptr = AsyncCheckpointer::open(CkptConfig::new(&ckpt_root, "r1", "main")).unwrap();
+            ckptr.save_async(
+                4,
+                vec![TensorInput { name: "w".into(), shape: vec![4], dtype: TensorDtype::U8, source: TensorSource::Host(vec![1; 4]) }],
+                Some(StreamCursor::initial(vh, 1)),
+                None,
+                "{}".into(),
+                true,
+            ).unwrap();
+            ckptr.flush().unwrap();
+        }
+        {
+            let mut w = LineageWalWriter::open_or_create(wal_path(&ckpt_root, "r1", "main")).unwrap();
+            for (dids, loss) in [(vec![9u64], 2.0), (vec![2u64], 9.0)] {
+                w.append(StepLineageRecord {
+                    step: 5,
+                    micro_batch: 0,
+                    doc_ids: dids,
+                    doc_token_counts: vec![4],
+                    batch_blake3: [3u8; 32],
+                    loss,
+                    grad_norm: 1.0,
+                    lr: 1e-4,
+                    tok_per_sec: 100.0,
+                    ckpt_step: None,
+                    view_hash: vh,
+                    prev_hash: GENESIS_HASH,
+                    record_hash: GENESIS_HASH,
+                }).unwrap();
+            }
+            w.sync().unwrap();
+        }
+        let b = export_blame_bundle(&ckpt_root, &store_root, "r1", "main", 5, "v1", &dir.join("retry.epbundle")).unwrap();
+        assert_eq!(b.docs.len(), 1);
+        assert_eq!(b.docs[0].doc_id, 2, "stale same-step attempt doc 9 must not bleed into BlameBundle");
+
+        // 4. Grandchild fork (main -> b1 -> b2 at step 4) + invalid override_lr rejection
+        assert!(branch_run(&ckpt_root, &store_root, "r1", "main", 4, "bad_lr", "v1", &[], None, Some(-1e-4)).is_err());
+        assert!(branch_run(&ckpt_root, &store_root, "r1", "main", 4, "bad_lr2", "v1", &[], None, Some(f64::NAN)).is_err());
+        let b1 = branch_run(&ckpt_root, &store_root, "r1", "main", 4, "b1", "v1", &[1], None, None).unwrap();
+        assert!(b1.cursor_rewound);
+        let b2 = branch_run(&ckpt_root, &store_root, "r1", "b1", 4, "b2", &b1.dataset_view_name, &[2], None, None).unwrap();
+        assert_eq!(b2.parent_branch, "b1");
+        // Restoring step 4 directly from grandchild branch `b2` walks ancestry to `main`!
+        let r_grand = epochfork_ckpt::restore_checkpoint(&ckpt_root, "r1", "b2", 4).unwrap();
+        assert_eq!(r_grand.manifest.step, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

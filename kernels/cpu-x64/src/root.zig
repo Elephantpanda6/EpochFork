@@ -354,7 +354,7 @@ pub export fn epfk_sse42_crc32c(seed: u32, data: [*]const u8, len: usize) callco
     var crc: u64 = ~@as(u64, seed) & 0xFFFF_FFFF;
     var i: usize = 0;
 
-    while (i + 8 <= len) : (i += 8) {
+    while (len - i >= 8) : (i += 8) {
         const word = std.mem.readInt(u64, data[i..][0..8], .little);
         asm ("crc32q %[w], %[c]"
             : [c] "+r" (crc),
@@ -456,8 +456,35 @@ inline fn mix64(x_in: u64) u64 {
     return z ^ (z >> 31);
 }
 
+const MERSENNE_P61: u64 = (1 << 61) - 1;
+
+/// Fast reduction modulo Mersenne prime P = 2^61 - 1 for universal hashing:
+/// computes `(a * x + b) mod (2^61 - 1)` without 128-bit division and without
+/// the mod-2^64 MSB correlation bug.
+inline fn universalModP61(a: u64, b: u64, x: u64) u64 {
+    const x_red: u64 = (x & MERSENNE_P61) +% (x >> 61);
+    const prod: u128 = @as(u128, a) * @as(u128, x_red) + @as(u128, b);
+    const lo: u64 = @truncate(prod & MERSENNE_P61);
+    const mid: u64 = @truncate((prod >> 61) & MERSENNE_P61);
+    const hi: u64 = @truncate(prod >> 122);
+    var sum: u64 = lo +% mid +% hi;
+    sum = (sum & MERSENNE_P61) +% (sum >> 61);
+    if (sum >= MERSENNE_P61) sum -= MERSENNE_P61;
+    return sum;
+}
+
+inline fn hashTokenWindow(tokens: [*]const u32, start: usize, k: usize) u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325 ^ (@as(u64, k) *% 0x9E37_79B9_7F4A_7C15);
+    for (0..k) |j| {
+        const tok_mixed = mix64(@as(u64, tokens[start + j]) ^ (@as(u64, j) *% 0x517C_C1B7_2722_0A95));
+        h = std.math.rotl(u64, h ^ tok_mixed, 27) *% 0x94D0_49BB_1331_11EB +% 0x52DC_E729;
+    }
+    return mix64(h);
+}
+
 /// Computes `n_perms` deterministic MinHash signature values over token k-grams
-/// (default k=5 for near-dup or k=13 for eval contamination).
+/// (default k=5 for near-dup or k=13 for eval contamination) using precomputed
+/// universal hash coefficients modulo Mersenne prime 2^61 - 1.
 pub export fn epfk_minhash_tokens(
     tokens: [*]const u32,
     n_tokens: usize,
@@ -473,19 +500,29 @@ pub export fn epfk_minhash_tokens(
     const k: usize = @min(@as(usize, ngram_k), n_tokens);
     const n_windows = n_tokens - k + 1;
 
-    for (0..n_windows) |w| {
-        var h: u64 = 0xCBF2_9CE4_8422_2325;
-        for (0..k) |j| {
-            h ^= @as(u64, tokens[w + j]);
-            h *%= 0x0000_0100_0000_01B3;
+    // Precompute (a, b) once on stack in chunks of 128 permutations (zero heap alloc, zero inner-loop recomputation).
+    var a_chunk: [128]u64 = undefined;
+    var b_chunk: [128]u64 = undefined;
+
+    var p_base: usize = 0;
+    while (p_base < n_perms) : (p_base += 128) {
+        const chunk_len = @min(@as(usize, 128), n_perms - p_base);
+        for (0..chunk_len) |j| {
+            const p = p_base + j;
+            var a = mix64(@as(u64, p) *% 2 +% 1) & MERSENNE_P61;
+            if (a == 0) a = 1;
+            const b = mix64(@as(u64, p) *% 2 +% 2) & MERSENNE_P61;
+            a_chunk[j] = a;
+            b_chunk[j] = b;
         }
-        const base_hash = mix64(h);
-        for (0..n_perms) |p| {
-            const a = mix64(@as(u64, p) *% 2 +% 1) | 1;
-            const b = mix64(@as(u64, p) *% 2 +% 2);
-            const perm_h = base_hash *% a +% b;
-            if (perm_h < out_sig[p]) {
-                out_sig[p] = perm_h;
+        for (0..n_windows) |w| {
+            const base_hash = hashTokenWindow(tokens, w, k);
+            for (0..chunk_len) |j| {
+                const perm_h = universalModP61(a_chunk[j], b_chunk[j], base_hash);
+                const p = p_base + j;
+                if (perm_h < out_sig[p]) {
+                    out_sig[p] = perm_h;
+                }
             }
         }
     }
@@ -503,12 +540,7 @@ pub export fn epfk_ngram_hashes(
     const k: usize = ngram_k;
     const n_windows = n_tokens - k + 1;
     for (0..n_windows) |w| {
-        var h: u64 = 0xCBF2_9CE4_8422_2325;
-        for (0..k) |j| {
-            h ^= @as(u64, tokens[w + j]);
-            h *%= 0x0000_0100_0000_01B3;
-        }
-        out_hashes[w] = mix64(h);
+        out_hashes[w] = hashTokenWindow(tokens, w, k);
     }
     return n_windows;
 }
@@ -717,4 +749,22 @@ test "epfk_pack_bfd handles u32::MAX seq_len with zero-length docs and guards n_
     // Must return 0 immediately without dereferencing pointers when n_docs > u32::MAX
     const huge: usize = @as(usize, std.math.maxInt(u32)) + 1;
     try std.testing.expectEqual(@as(usize, 0), epfk_pack_bfd(&zero_lens, huge, 1024, &bins, &rem, &idx));
+}
+
+test "universalModP61 eliminates mod-2^64 MSB correlation across permutations" {
+    const x1: u64 = 0x1234_5678_9ABC_DEF0;
+    const x2: u64 = x1 ^ (@as(u64, 1) << 63);
+    var both_same_half: usize = 0;
+    const half: u64 = MERSENNE_P61 / 2;
+    for (0..64) |p| {
+        var a = mix64(@as(u64, p) *% 2 +% 1) & MERSENNE_P61;
+        if (a == 0) a = 1;
+        const b = mix64(@as(u64, p) *% 2 +% 2) & MERSENNE_P61;
+        const h1 = universalModP61(a, b, x1);
+        const h2 = universalModP61(a, b, x2);
+        try std.testing.expect(h1 < MERSENNE_P61 and h2 < MERSENNE_P61);
+        if ((h1 < half) == (h2 < half)) both_same_half += 1;
+    }
+    // Under mod 2^64, both_same_half was 0 (100% anti-correlated). Under Mersenne P61, it should be ~32.
+    try std.testing.expect(both_same_half >= 16 and both_same_half <= 48);
 }

@@ -126,7 +126,10 @@ enum Commands {
         #[arg(long)]
         ckpt_root: PathBuf,
         #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
-        token: String,
+        token: Option<String>,
+        /// Read Hub auth token from a file (preferred over `--token` to keep secrets out of argv).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
     },
     /// Push a committed checkpoint step (with byte-range resume & anchored base) to a Hub.
     SyncPush {
@@ -135,7 +138,10 @@ enum Commands {
         #[arg(long)]
         fingerprint: String,
         #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
-        token: String,
+        token: Option<String>,
+        /// Read Hub auth token from a file (preferred over `--token` to keep secrets out of argv).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
         #[arg(long)]
         ckpt_root: PathBuf,
         #[arg(long)]
@@ -152,7 +158,10 @@ enum Commands {
         #[arg(long)]
         fingerprint: String,
         #[arg(long, env = "EPOCHFORK_HUB_TOKEN")]
-        token: String,
+        token: Option<String>,
+        /// Read Hub auth token from a file (preferred over `--token` to keep secrets out of argv).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
         #[arg(long)]
@@ -192,9 +201,43 @@ enum CkptAction {
     },
 }
 
-fn validate_hub_token(token: &str) -> Result<()> {
-    if token.trim().is_empty() {
-        anyhow::bail!("--token / EPOCHFORK_HUB_TOKEN must not be empty or whitespace-only");
+fn resolve_hub_token(token: Option<String>, token_file: Option<PathBuf>) -> Result<String> {
+    let raw = match (token, token_file) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("pass either --token (or EPOCHFORK_HUB_TOKEN) or --token-file, not both")
+        }
+        (None, None) => {
+            anyhow::bail!("missing Hub auth token: pass --token-file <PATH>, --token <TOK>, or EPOCHFORK_HUB_TOKEN")
+        }
+        (Some(t), None) => t,
+        (None, Some(path)) => {
+            let content = std::fs::read_to_string(&path).map_err(|e| {
+                anyhow::anyhow!("failed to read --token-file '{}': {e}", path.display())
+            })?;
+            content.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+    };
+    if raw.trim().is_empty() {
+        anyhow::bail!("--token / --token-file / EPOCHFORK_HUB_TOKEN must not be empty or whitespace-only");
+    }
+    Ok(raw)
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
     }
     Ok(())
 }
@@ -215,7 +258,7 @@ fn run_bisect_eval(cmd_str: &str) -> std::result::Result<BisectVerdict, String> 
     #[cfg(windows)]
     let status = {
         let wrapped = format!(
-            "$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; try {{ & {{ {cmd_str} }}; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $?) {{ exit 127 }} }} catch {{ exit 127 }}"
+            "$ErrorActionPreference = 'Stop'; $global:LASTEXITCODE = $null; try {{ & {{ {cmd_str} }}; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $?) {{ [Console]::Error.WriteLine('PowerShell bisect eval returned $false'); exit 127 }} }} catch {{ [Console]::Error.WriteLine($_.ToString()); exit 127 }}"
         );
         Command::new("powershell")
             .args(["-NoProfile", "-Command", &wrapped])
@@ -245,12 +288,19 @@ fn run_cli(cli: Cli) -> Result<()> {
             println!("  AVX-512     : {}", feat.avx512());
             match CudaContextHandle::device_count() {
                 Ok(n) if n > 0 => {
-                    let ctx = CudaContextHandle::retain_primary(0)?;
-                    println!(
-                        "CUDA Device 0 : {} ({} MiB, Driver API Primary Context OK)",
-                        ctx.info().name,
-                        ctx.info().total_mem_bytes / (1024 * 1024)
-                    );
+                    for ord in 0..n {
+                        match CudaContextHandle::device_info(ord) {
+                            Ok((name, total_mem_bytes)) => {
+                                println!(
+                                    "CUDA Device {} : {} ({} MiB, Driver API OK, context-free)",
+                                    ord,
+                                    name,
+                                    total_mem_bytes / (1024 * 1024)
+                                );
+                            }
+                            Err(e) => println!("CUDA Device {} : query failed ({e})", ord),
+                        }
+                    }
                 }
                 Ok(_) => println!("CUDA          : 0 devices detected"),
                 Err(e) => println!("CUDA          : unavailable ({e})"),
@@ -276,7 +326,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             docs,
             min_quality,
         } => {
-            let ds = DatasetStore::open_or_create(&store)?;
+            let ds = DatasetStore::open_existing(&store)?;
             let child = ds.create_derived_view(&from, &name, &docs, min_quality)?;
             println!(
                 "CREATED zero-copy MVCC view '{}' from '{}' (hash={}, active_docs={}/{})",
@@ -423,8 +473,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             store,
             ckpt_root,
             token,
+            token_file,
         } => {
-            validate_hub_token(&token)?;
+            let token = resolve_hub_token(token, token_file)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
                 let hub = start_hub(
@@ -438,7 +489,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 .await?;
                 println!("EPOCHFORK HUB TLS 1.3 LISTENING: {}", hub.addr);
                 println!("CERT_BLAKE3_FINGERPRINT={}", hub.cert_blake3_hex);
-                tokio::signal::ctrl_c().await?;
+                wait_for_shutdown_signal().await?;
                 hub.shutdown().await;
                 Ok::<(), anyhow::Error>(())
             })?;
@@ -447,12 +498,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             addr,
             fingerprint,
             token,
+            token_file,
             ckpt_root,
             run,
             branch,
             step,
         } => {
-            validate_hub_token(&token)?;
+            let token = resolve_hub_token(token, token_file)?;
             let rt = tokio::runtime::Runtime::new()?;
             let summary = rt.block_on(async move {
                 let mut client = HubClient::connect(&addr, &fingerprint, &token).await?;
@@ -473,6 +525,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             addr,
             fingerprint,
             token,
+            token_file,
             store,
             view,
             cache_mb,
@@ -481,7 +534,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             branch,
             step,
         } => {
-            validate_hub_token(&token)?;
+            let token = resolve_hub_token(token, token_file)?;
             let want_view = match (store.is_some(), view.is_some()) {
                 (true, true) => true,
                 (false, false) => false,
@@ -903,5 +956,42 @@ mod tests {
         ])
         .unwrap();
         run_cli(cli).unwrap();
+    }
+
+    #[test]
+    fn cli08_token_file_and_quarantine_open_existing() {
+        let dir = TestDir::new("cli08");
+
+        // 1. Quarantine must fail closed without creating missing store directory
+        let missing_store = dir.path().join("missing_q_store");
+        let q_cli = Cli::try_parse_from([
+            "epochfork",
+            "quarantine",
+            "--store",
+            missing_store.to_str().unwrap(),
+            "--from",
+            "v1",
+            "--name",
+            "v2",
+            "--docs",
+            "0",
+        ])
+        .unwrap();
+        assert!(run_cli(q_cli).is_err());
+        assert!(!missing_store.exists());
+
+        // 2. --token-file trims trailing CRLF/LF and rejects empty/both/neither
+        let tok_path = dir.path().join("hub.token");
+        fs::write(&tok_path, "super-secret-file-token\r\n").unwrap();
+        assert_eq!(
+            resolve_hub_token(None, Some(tok_path.clone())).unwrap(),
+            "super-secret-file-token"
+        );
+        assert!(resolve_hub_token(Some("inline".into()), Some(tok_path)).is_err());
+        assert!(resolve_hub_token(None, None).is_err());
+
+        let empty_tok_path = dir.path().join("empty.token");
+        fs::write(&empty_tok_path, "   \r\n").unwrap();
+        assert!(resolve_hub_token(None, Some(empty_tok_path)).is_err());
     }
 }

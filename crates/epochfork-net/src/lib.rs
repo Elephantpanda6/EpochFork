@@ -958,7 +958,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let token = "efn06-wal";
 
-        let manifest = epochfork_ckpt::CheckpointManifest {
+        let mut manifest = epochfork_ckpt::CheckpointManifest {
             version: 1,
             run_id: "runW".into(),
             branch: "main".into(),
@@ -966,6 +966,9 @@ mod tests {
             is_base: true,
             base_branch: "main".into(),
             base_step: 0,
+            base_data_file: None,
+            base_manifest_blake3: None,
+            manifest_blake3: None,
             cursor: None,
             metadata_json: "{}".into(),
             rng_chunk: None,
@@ -975,6 +978,7 @@ mod tests {
             stall_us: 0,
             data_file: "step_00000000.epckpt".into(),
         };
+        manifest.manifest_blake3 = Some(manifest.compute_manifest_blake3().unwrap());
         let mut mbytes = Vec::new();
         ciborium::into_writer(&manifest, &mut mbytes).unwrap();
         let mhex = hex::encode(blake3::hash(&mbytes).as_bytes());
@@ -1214,7 +1218,7 @@ mod tests {
         std::fs::write(&data_path, &big_data).unwrap();
 
         // Also write a minimal valid base manifest referencing it so pull_checkpoint_step downloads it
-        let manifest = epochfork_ckpt::CheckpointManifest {
+        let mut manifest = epochfork_ckpt::CheckpointManifest {
             version: 1,
             run_id: "run_cache".into(),
             branch: "main".into(),
@@ -1222,6 +1226,9 @@ mod tests {
             is_base: true,
             base_branch: "main".into(),
             base_step: 0,
+            base_data_file: None,
+            base_manifest_blake3: None,
+            manifest_blake3: None,
             cursor: None,
             metadata_json: "{}".into(),
             rng_chunk: None,
@@ -1231,6 +1238,7 @@ mod tests {
             stall_us: 0,
             data_file: "step_00000000.epckpt".into(),
         };
+        manifest.manifest_blake3 = Some(manifest.compute_manifest_blake3().unwrap());
         let mut mbytes = Vec::new();
         ciborium::into_writer(&manifest, &mut mbytes).unwrap();
         std::fs::write(epochfork_ckpt::manifest_path(&bdir, 0), &mbytes).unwrap();
@@ -1850,5 +1858,128 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, ProtoError::SeqOverflow(s) if s == (1u64 << 48)));
+    }
+
+    #[tokio::test]
+    async fn efn14_wave0e_auth_401_cache_pinning_sibling_tmp_and_immutable_manifests() {
+        let dir = tempdir().unwrap();
+        let hub_store = dir.path().join("hub_store");
+        let hub_ckpt = dir.path().join("hub_ckpt");
+        let _rep = seed_test_view(&hub_store, "v_pin");
+        let token = "efn14-secret-token";
+
+        let hub = start_hub(
+            "127.0.0.1:0",
+            HubConfig {
+                store_root: hub_store.clone(),
+                ckpt_root: hub_ckpt.clone(),
+                auth_token: token.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let addr = hub.addr.to_string();
+        let fp = hub.cert_blake3_hex.clone();
+
+        // 1. Wrong token returns crisp Remote 401 / AuthFailed instead of raw MacInvalid!
+        let err = match HubClient::connect(&addr, &fp, "wrong-token-14").await {
+            Ok(_) => panic!("wrong token must not connect"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, HubError::Remote { code: 401, .. } | HubError::AuthFailed(_)),
+            "wrong token must fail with 401/AuthFailed, got {err:?}"
+        );
+
+        // 2. LocalLruCache smaller than view size rejects sync cleanly (prevents self-eviction)
+        let mut tiny_cache = LocalLruCache::open(dir.path().join("tiny_cache"), 64).unwrap();
+        let mut client = HubClient::connect(&addr, &fp, token).await.unwrap();
+        assert!(
+            client.sync_view_to_cache("v_pin", &mut tiny_cache).await.is_err(),
+            "view larger than cache max_bytes must fail closed instead of self-evicting"
+        );
+
+        // 3. LocalLruCache::open preserves fresh sibling-PID `.shard.<other_pid>.<seq>.tmp`
+        let sib_root = dir.path().join("sib_cache");
+        let sib_shards = sib_root.join("shards");
+        std::fs::create_dir_all(&sib_shards).unwrap();
+        let other_pid = std::process::id().wrapping_add(11111).max(2);
+        let sib_tmp = sib_shards.join(format!(".abcd.shard.{other_pid}.1.tmp"));
+        std::fs::write(&sib_tmp, b"in-flight").unwrap();
+        let _sib_cache = LocalLruCache::open(&sib_root, 1024 * 1024).unwrap();
+        assert!(sib_tmp.exists(), "fresh sibling PID temp file must not be deleted");
+
+        // 4. Immutable `steps/manifests/<hash>.manifest.cbor` survives base step 0 re-save across push+pull!
+        let prod_ckpt = dir.path().join("prod_ckpt");
+        let mut ckptr = AsyncCheckpointer::open(CkptConfig::new(&prod_ckpt, "run14", "main")).unwrap();
+        let w0: Vec<u8> = (0..128u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let w1: Vec<u8> = (0..128u32).flat_map(|i| ((i + 1) as f32).to_le_bytes()).collect();
+        let w0_v2: Vec<u8> = (0..128u32).flat_map(|i| ((i + 99) as f32).to_le_bytes()).collect();
+
+        ckptr
+            .save_async(
+                0,
+                vec![TensorInput {
+                    name: "w".into(),
+                    shape: vec![128],
+                    dtype: TensorDtype::Fp32,
+                    source: TensorSource::Host(w0),
+                }],
+                None,
+                None,
+                "{}".into(),
+                true,
+            )
+            .unwrap();
+        ckptr.flush().unwrap();
+        ckptr
+            .save_async(
+                1,
+                vec![TensorInput {
+                    name: "w".into(),
+                    shape: vec![128],
+                    dtype: TensorDtype::Fp32,
+                    source: TensorSource::Host(w1.clone()),
+                }],
+                None,
+                None,
+                "{}".into(),
+                false,
+            )
+            .unwrap();
+        ckptr.flush().unwrap();
+        // Overwrite base step 0 with new weights; delta step 1 stays pinned to the immutable original base!
+        ckptr
+            .save_async(
+                0,
+                vec![TensorInput {
+                    name: "w".into(),
+                    shape: vec![128],
+                    dtype: TensorDtype::Fp32,
+                    source: TensorSource::Host(w0_v2),
+                }],
+                None,
+                None,
+                "{}".into(),
+                true,
+            )
+            .unwrap();
+        ckptr.flush().unwrap();
+        drop(ckptr);
+
+        client
+            .push_checkpoint_step(&prod_ckpt, "run14", "main", 1)
+            .await
+            .unwrap();
+        let pull_dir = dir.path().join("pull14");
+        client
+            .pull_checkpoint_step(&pull_dir, "run14", "main", 1)
+            .await
+            .unwrap();
+        let restored = restore_checkpoint(&pull_dir, "run14", "main", 1).unwrap();
+        assert_eq!(restored.tensors[0].bytes, w1);
+
+        drop(client);
+        hub.shutdown().await;
     }
 }

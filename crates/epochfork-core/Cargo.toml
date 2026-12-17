@@ -9,7 +9,11 @@ thiserror.workspace = true
 serde.workspace = true
 ciborium.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
 hex.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

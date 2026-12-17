@@ -25,6 +25,10 @@ manifest-path = "crates/epochfork-py/Cargo.toml"
 python-source = "python"
 module-name = "epochfork._native"
 features = ["pyo3/extension-module"]
+include = [
+    { path = "kernels/cuda/epochfork_kernels.fatbin", format = ["sdist", "wheel"] },
+    { path = "kernels/cuda/*.manifest.json", format = ["sdist", "wheel"] },
+]
 
 [tool.uv]
 managed = true

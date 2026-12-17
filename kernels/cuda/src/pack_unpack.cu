@@ -65,21 +65,22 @@ __global__ void epfk_build_varlen_positions(
     }
 }
 
-/// Parallel GPU block-reduced 64-bit SplitMix checksum over a contiguous `uint32_t` tensor buffer.
-/// Writes one deterministic 64-bit partial hash per CUDA block into `out_block_hashes[blockIdx.x]`.
-__global__ void epfk_tensor_checksum_u32(
+/// Canonical, grid-independent parallel GPU 64-bit SplitMix checksum over `n_u32` `u32` words.
+/// Hashes strictly elements `i < n_u32` (never idle threads) and combines via associative XOR,
+/// so the final XOR over `out_block_hashes[0..gridDim.x]` is invariant to `gridDim.x` and `blockDim.x`.
+__global__ __launch_bounds__(256) void epfk_tensor_checksum_u32(
     const uint32_t* __restrict__ data,
     uint64_t n_u32,
     uint64_t* __restrict__ out_block_hashes
 ) {
-    __shared__ uint64_t sdata[256];
-    uint64_t tid = (uint64_t)threadIdx.x;
+    __shared__ uint64_t sdata[8]; // Up to 256 / 32 = 8 warp partials
+    uint32_t tid = threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
-    uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + tid;
+    uint64_t i = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)tid;
 
-    uint64_t acc = 0x9E3779B97F4A7C15ULL ^ (i * 0xBF58476D1CE4E5B9ULL);
+    uint64_t acc = 0ULL;
     for (; i < n_u32; i += stride) {
-        uint64_t v = ((uint64_t)data[i] + (i * 0x94D049BB133111EBULL));
+        uint64_t v = ((uint64_t)data[i] + 0x9E3779B97F4A7C15ULL) ^ (i * 0x94D049BB133111EBULL);
         v ^= v >> 30;
         v *= 0xBF58476D1CE4E5B9ULL;
         v ^= v >> 27;
@@ -87,17 +88,28 @@ __global__ void epfk_tensor_checksum_u32(
         v ^= v >> 31;
         acc ^= v;
     }
-    sdata[tid] = acc;
+
+    // Intra-warp reduction via shuffle (handles arbitrary blockDim.x <= 256 safely)
+    uint32_t active_mask = __activemask();
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc ^= __shfl_xor_sync(active_mask, acc, offset);
+    }
+
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5;
+    if (lane == 0 && warp_id < 8u) {
+        sdata[warp_id] = acc;
+    }
     __syncthreads();
 
-    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) {
-            sdata[tid] ^= sdata[tid + s];
-        }
-        __syncthreads();
-    }
     if (tid == 0) {
-        out_block_hashes[blockIdx.x] = sdata[0];
+        uint32_t n_warps = (blockDim.x + 31u) >> 5;
+        if (n_warps > 8u) n_warps = 8u;
+        uint64_t block_hash = 0ULL;
+        for (uint32_t w = 0; w < n_warps; ++w) {
+            block_hash ^= sdata[w];
+        }
+        out_block_hashes[blockIdx.x] = block_hash;
     }
 }
 

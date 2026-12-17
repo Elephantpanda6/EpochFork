@@ -2,9 +2,10 @@ pub mod engine;
 pub mod manifest;
 
 pub use engine::{
-    branch_dir, list_committed_steps, load_manifest, manifest_path, restore_checkpoint, run_dir,
-    verify_checkpoint, AsyncCheckpointer, CkptConfig, CkptError, RawCudaPtr, RestoredCheckpoint,
-    RestoredTensor, TensorInput, TensorSource,
+    branch_dir, list_committed_steps, list_committed_steps_with_ancestry, load_manifest,
+    load_manifest_with_ancestry, manifest_path, restore_checkpoint, run_dir, verify_checkpoint,
+    AsyncCheckpointer, CkptConfig, CkptError, RawCudaPtr, RestoredCheckpoint, RestoredTensor,
+    TensorInput, TensorSource,
 };
 pub use manifest::{BranchHead, CheckpointManifest, TensorChunkMeta, TensorCodec, TensorDtype};
 
@@ -414,12 +415,14 @@ mod tests {
         let expected3: Vec<u8> = [3.0f32; 8].iter().flat_map(|x| x.to_le_bytes()).collect();
         assert_eq!(r0.tensors[0].bytes, expected3);
 
-        // Craft self-referential delta (step 1 -> step 1) -> must fail closed with InvalidTensor
+        // Craft self-referential delta (step 1 -> step 1) with valid manifest_blake3 -> must fail closed with InvalidTensor
         let m1_path = manifest_path(&branch_dir(&dir, "run1", "main"), 1);
         let mut self_ref = m1.clone();
         self_ref.is_base = false;
         self_ref.base_branch = "main".into();
         self_ref.base_step = 1;
+        self_ref.base_manifest_blake3 = None;
+        self_ref.manifest_blake3 = Some(self_ref.compute_manifest_blake3().unwrap());
         let mut b = Vec::new();
         ciborium::into_writer(&self_ref, &mut b).unwrap();
         std::fs::write(&m1_path, &b).unwrap();
@@ -433,6 +436,8 @@ mod tests {
         c1.is_base = false;
         c1.base_branch = "main".into();
         c1.base_step = 2;
+        c1.base_manifest_blake3 = None;
+        c1.manifest_blake3 = Some(c1.compute_manifest_blake3().unwrap());
         let mut b1 = Vec::new();
         ciborium::into_writer(&c1, &mut b1).unwrap();
         std::fs::write(&m1_path, &b1).unwrap();
@@ -442,6 +447,8 @@ mod tests {
         c2.is_base = false;
         c2.base_branch = "main".into();
         c2.base_step = 1;
+        c2.base_manifest_blake3 = None;
+        c2.manifest_blake3 = Some(c2.compute_manifest_blake3().unwrap());
         let mut b2 = Vec::new();
         ciborium::into_writer(&c2, &mut b2).unwrap();
         std::fs::write(&m2_path, &b2).unwrap();
@@ -477,9 +484,10 @@ mod tests {
         let bdir = branch_dir(&dir, "run1", "main");
         let mpath = manifest_path(&bdir, 0);
 
-        // 1. Huge compressed_len > file_len -> must fail with InvalidTensor BEFORE allocating
+        // 1. Huge compressed_len > file_len (even with recomputed manifest_blake3) -> must fail with InvalidTensor BEFORE allocating
         let mut huge_comp = orig.clone();
         huge_comp.tensors[0].compressed_len = 1u64 << 50;
+        huge_comp.manifest_blake3 = Some(huge_comp.compute_manifest_blake3().unwrap());
         let mut buf = Vec::new();
         ciborium::into_writer(&huge_comp, &mut buf).unwrap();
         std::fs::write(&mpath, &buf).unwrap();
@@ -489,6 +497,7 @@ mod tests {
         // 2. Tampered raw_len != shape * elem_bytes -> must fail with InvalidTensor BEFORE decompressing
         let mut bad_raw = orig.clone();
         bad_raw.tensors[0].raw_len = 1u64 << 40;
+        bad_raw.manifest_blake3 = Some(bad_raw.compute_manifest_blake3().unwrap());
         let mut buf2 = Vec::new();
         ciborium::into_writer(&bad_raw, &mut buf2).unwrap();
         std::fs::write(&mpath, &buf2).unwrap();
@@ -506,6 +515,7 @@ mod tests {
         bomb_manifest.tensors[0].compressed_len = bomb_comp.len() as u64;
         bomb_manifest.tensors[0].crc32c = epochfork_core::crc32c(0, &bomb_comp);
         bomb_manifest.tensors[0].raw_len = 16;
+        bomb_manifest.manifest_blake3 = Some(bomb_manifest.compute_manifest_blake3().unwrap());
         let mut buf3 = Vec::new();
         ciborium::into_writer(&bomb_manifest, &mut buf3).unwrap();
         std::fs::write(&mpath, &buf3).unwrap();
@@ -521,6 +531,7 @@ mod tests {
         trunc_manifest.tensors[0].compressed_len = trunc_comp.len() as u64;
         trunc_manifest.tensors[0].crc32c = epochfork_core::crc32c(0, &trunc_comp);
         trunc_manifest.tensors[0].raw_len = 16;
+        trunc_manifest.manifest_blake3 = Some(trunc_manifest.compute_manifest_blake3().unwrap());
         let mut buf4 = Vec::new();
         ciborium::into_writer(&trunc_manifest, &mut buf4).unwrap();
         std::fs::write(&mpath, &buf4).unwrap();
@@ -583,6 +594,18 @@ mod tests {
         ckptr_b2.flush().unwrap();
         drop(ckptr_b2);
         assert!(!m1.is_base);
+        // With BUG-01 fixed, step 1 still pins its original immutable base manifest; clear
+        // `base_manifest_blake3` to simulate a legacy v1 manifest resolving the smaller base step 0.
+        let mut legacy_m1 = m1.clone();
+        legacy_m1.base_manifest_blake3 = None;
+        legacy_m1.manifest_blake3 = Some(legacy_m1.compute_manifest_blake3().unwrap());
+        let mut legacy_buf = Vec::new();
+        ciborium::into_writer(&legacy_m1, &mut legacy_buf).unwrap();
+        std::fs::write(
+            manifest_path(&branch_dir(&dir, "run_delta_len", "main"), 1),
+            &legacy_buf,
+        )
+        .unwrap();
         let err5 = restore_checkpoint(&dir, "run_delta_len", "main", 1).unwrap_err();
         assert!(matches!(err5, CkptError::InvalidTensor(_, _)), "got {err5:?}");
 
@@ -643,12 +666,71 @@ mod tests {
             matches!(flush_err, CkptError::BackgroundFailure(_)),
             "got {flush_err:?}"
         );
-        // Step 21 MUST NOT have been written to disk because worker failed closed on job 20's error!
+        // Neither step 20 NOR step 21 should commit when HEAD.cbor is corrupt (BUG-08)!
         let steps = list_committed_steps(&dir, "run1", "main").unwrap();
         assert!(
-            !steps.contains(&21),
-            "queued step 21 should not commit after background failure: {steps:?}"
+            !steps.contains(&20) && !steps.contains(&21),
+            "corrupt HEAD must block both step 20 and queued step 21: {steps:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave0d_base_resave_preserves_dependent_delta_and_manifest_tamper_fails_closed() {
+        let dir = temp_dir("wave0d_ckpt");
+        let mut cfg = CkptConfig::new(&dir, "run1", "main");
+        cfg.base_interval = 10;
+        let mut ckptr = AsyncCheckpointer::open(cfg).unwrap();
+
+        let mk_bf16 = |base: u16| -> Vec<TensorInput> {
+            let mut bytes = Vec::with_capacity(64);
+            for i in 0..32u16 {
+                bytes.extend_from_slice(&base.wrapping_add(i).to_le_bytes());
+            }
+            vec![TensorInput {
+                name: "w".into(),
+                shape: vec![32],
+                dtype: TensorDtype::Bf16,
+                source: TensorSource::Host(bytes),
+            }]
+        };
+
+        // 1. Duplicate tensor names must be rejected up front
+        let dup = vec![
+            TensorInput { name: "w".into(), shape: vec![4], dtype: TensorDtype::U8, source: TensorSource::Host(vec![1; 4]) },
+            TensorInput { name: "w".into(), shape: vec![4], dtype: TensorDtype::U8, source: TensorSource::Host(vec![2; 4]) },
+        ];
+        assert!(matches!(
+            ckptr.save_async(0, dup, None, None, "{}".into(), true),
+            Err(CkptError::InvalidTensor(_, _))
+        ));
+
+        // 2. Save Base step 0, then Delta step 1, then OVERWRITE Base step 0 with different weights!
+        ckptr.save_async(0, mk_bf16(0x3F80), None, None, "{\"v\":1}".into(), true).unwrap();
+        ckptr.save_async(1, mk_bf16(0x3F81), None, None, "{\"v\":2}".into(), false).unwrap();
+        ckptr.flush().unwrap();
+        ckptr.save_async(0, mk_bf16(0x4100), None, None, "{\"v\":3}".into(), true).unwrap();
+        ckptr.flush().unwrap();
+
+        // BOTH new step 0 AND old delta step 1 must restore bit-identically (BUG-01)!
+        let r0 = restore_checkpoint(&dir, "run1", "main", 0).unwrap();
+        assert_eq!(r0.manifest.metadata_json, "{\"v\":3}");
+        let r1 = restore_checkpoint(&dir, "run1", "main", 1).unwrap();
+        assert_eq!(r1.manifest.metadata_json, "{\"v\":2}");
+        assert_eq!(r1.tensors[0].bytes[0..2], 0x3F81u16.to_le_bytes());
+
+        // 3. Tampering with metadata_json inside manifest.cbor must fail manifest_blake3 (BUG-08)!
+        let mpath = manifest_path(&branch_dir(&dir, "run1", "main"), 1);
+        let mut m = load_manifest(&dir, "run1", "main", 1).unwrap();
+        m.metadata_json = "{\"v\":999}".into();
+        let mut bad_bytes = Vec::new();
+        ciborium::into_writer(&m, &mut bad_bytes).unwrap();
+        std::fs::write(&mpath, &bad_bytes).unwrap();
+        assert!(matches!(
+            load_manifest(&dir, "run1", "main", 1),
+            Err(CkptError::IntegrityMismatch { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
