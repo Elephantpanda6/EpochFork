@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -101,9 +102,32 @@ def _pack_bits_le(bits: Sequence[int]) -> bytes:
 class TrlSftDpoGrpoAdapter:
     """Builds SFT assistant loss-mask bitmaps, DPO preference pairs, and GRPO completion groups."""
 
-    def __init__(self, config: Optional[TrlAdapterConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[TrlAdapterConfig] = None,
+        *,
+        use_native: Optional[bool] = None,
+    ) -> None:
         self.config = config if config is not None else TrlAdapterConfig()
         self.config.validate()
+        self._use_native = use_native
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
+
+    def create_native_replay_buffer(
+        self,
+        *,
+        capacity: int = 1024,
+        max_policy_lag: int = 4,
+        max_kl: float = 0.25,
+    ) -> Any:
+        """Creates a native Rust `NativePolicyReplayBuffer` when compiled, else returns `None`."""
+        native = _get_native(self._use_native)
+        if native is None:
+            return None
+        return native.NativePolicyReplayBuffer(int(capacity), int(max_policy_lag), float(max_kl))
 
     def build_sft_loss_mask(
         self,

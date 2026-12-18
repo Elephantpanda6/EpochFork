@@ -1,0 +1,18 @@
+{
+  "source_file": "kernels/cuda/src/v2_kernels.cu",
+  "fatbin_file": "kernels/cuda/epochfork_v2_kernels.fatbin",
+  "source_sha256": "73d1736f37d1384b1206492ee7a8ea68685dd78d04b3678a2c4d6ee4bc75aef5",
+  "fatbin_sha256": "88e741a21aa6fe7e9cf6d5714c26d4f38b89b3c0bdac1a01f665d4248fc420da",
+  "fatbin_bytes": 330752,
+  "cuda_version": "13.0",
+  "gencodes": [
+    "arch=compute_75,code=sm_75",
+    "arch=compute_80,code=sm_80",
+    "arch=compute_89,code=sm_89",
+    "arch=compute_90,code=sm_90",
+    "arch=compute_90,code=compute_90",
+    "arch=compute_100,code=sm_100",
+    "arch=compute_120,code=sm_120",
+    "arch=compute_120,code=compute_120"
+  ]
+}

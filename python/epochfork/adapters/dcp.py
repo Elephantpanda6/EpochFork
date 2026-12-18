@@ -16,6 +16,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -126,6 +127,25 @@ class _StoredDeltaEntry:
     base_checkpoint_id: Optional[str]
     compressed_payload: bytes
     raw_checksum: str
+    native_encoding: Optional[str] = None
+
+
+_NATIVE_CODEC_DTYPES = frozenset(
+    {
+        "bf16",
+        "bfloat16",
+        "fp16",
+        "float16",
+        "fp32",
+        "float32",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "i8",
+        "int8",
+        "u8",
+        "uint8",
+    }
+)
 
 
 def _xor_bytes(a: bytes, b: bytes) -> bytes:
@@ -163,12 +183,18 @@ class DeltaStoreBackend(Protocol):
 
 
 class InMemoryDeltaBackend:
-    """Deterministic in-memory XOR-delta + zlib backend mirroring EpochFork delta semantics."""
+    """Deterministic in-memory delta backend using native Rust Zstd ordered-float codecs when
+    available and falling back to pure-Python XOR + zlib otherwise."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_native: Optional[bool] = None) -> None:
         self._lock = threading.RLock()
         self._entries: dict[str, dict[str, _StoredDeltaEntry]] = {}
         self._metadata: dict[str, DcpMetadata] = {}
+        self._use_native = use_native
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def put_tensor(
         self,
@@ -182,10 +208,11 @@ class InMemoryDeltaBackend:
         compression_level: int,
     ) -> WriteResult:
         raw_checksum = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+        native = _get_native(self._use_native)
         with self._lock:
             is_delta = False
             effective_base: Optional[str] = None
-            payload_to_compress = raw_bytes
+            base_raw: Optional[bytes] = None
 
             if base_checkpoint_id is not None and base_checkpoint_id in self._entries:
                 base_entry = self._entries[base_checkpoint_id].get(storage_key)
@@ -196,11 +223,22 @@ class InMemoryDeltaBackend:
                     and base_entry.raw_nbytes == len(raw_bytes)
                 ):
                     base_raw = self._reconstruct_locked(base_checkpoint_id, storage_key)
-                    payload_to_compress = _xor_bytes(raw_bytes, base_raw)
                     is_delta = True
                     effective_base = base_checkpoint_id
 
-            compressed = zlib.compress(payload_to_compress, level=compression_level)
+            native_encoding: Optional[str] = None
+            if native is not None and dtype in _NATIVE_CODEC_DTYPES:
+                enc_name, comp_bytes = native.py_encode_delta_v2(
+                    dtype, raw_bytes, base_raw, int(compression_level)
+                )
+                native_encoding = str(enc_name)
+                compressed = bytes(comp_bytes)
+            else:
+                payload_to_compress = (
+                    _xor_bytes(raw_bytes, base_raw) if base_raw is not None else raw_bytes
+                )
+                compressed = zlib.compress(payload_to_compress, level=compression_level)
+
             entry = _StoredDeltaEntry(
                 checkpoint_id=checkpoint_id,
                 storage_key=storage_key,
@@ -211,8 +249,17 @@ class InMemoryDeltaBackend:
                 base_checkpoint_id=effective_base,
                 compressed_payload=compressed,
                 raw_checksum=raw_checksum,
+                native_encoding=native_encoding,
             )
             self._entries.setdefault(checkpoint_id, {})[storage_key] = entry
+            storage_data: dict[str, Any] = {
+                "checkpoint_id": checkpoint_id,
+                "shape": list(shape),
+                "dtype": dtype,
+                "base_checkpoint_id": effective_base,
+            }
+            if native_encoding is not None:
+                storage_data["native_encoding"] = native_encoding
             return WriteResult(
                 index_fqn=storage_key.split("@", 1)[0],
                 size_in_bytes=len(compressed),
@@ -220,12 +267,7 @@ class InMemoryDeltaBackend:
                 storage_key=storage_key,
                 is_delta=is_delta,
                 checksum=raw_checksum,
-                storage_data={
-                    "checkpoint_id": checkpoint_id,
-                    "shape": list(shape),
-                    "dtype": dtype,
-                    "base_checkpoint_id": effective_base,
-                },
+                storage_data=storage_data,
             )
 
     def _reconstruct_locked(self, checkpoint_id: str, storage_key: str) -> bytes:
@@ -246,10 +288,40 @@ class InMemoryDeltaBackend:
             cur_id = entry.base_checkpoint_id
 
         chain.reverse()
-        acc = zlib.decompress(chain[0].compressed_payload)
+        head = chain[0]
+        if head.native_encoding is not None:
+            native = _get_native(use_native=True)
+            if native is None:
+                raise RuntimeError(
+                    "native extension `epochfork._native` required to decode native delta entry"
+                )
+            acc = bytes(
+                native.py_decode_delta_v2(
+                    head.dtype, head.native_encoding, head.compressed_payload, None, head.raw_nbytes
+                )
+            )
+        else:
+            acc = zlib.decompress(head.compressed_payload)
+
         for delta_entry in chain[1:]:
-            diff = zlib.decompress(delta_entry.compressed_payload)
-            acc = _xor_bytes(acc, diff)
+            if delta_entry.native_encoding is not None:
+                native = _get_native(use_native=True)
+                if native is None:
+                    raise RuntimeError(
+                        "native extension `epochfork._native` required to decode native delta entry"
+                    )
+                acc = bytes(
+                    native.py_decode_delta_v2(
+                        delta_entry.dtype,
+                        delta_entry.native_encoding,
+                        delta_entry.compressed_payload,
+                        acc,
+                        delta_entry.raw_nbytes,
+                    )
+                )
+            else:
+                diff = zlib.decompress(delta_entry.compressed_payload)
+                acc = _xor_bytes(acc, diff)
         return acc
 
     def get_tensor(
@@ -390,10 +462,14 @@ class EpochForkStorageWriter:
         config: DcpStorageConfig,
         *,
         backend: Optional[DeltaStoreBackend] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
-        self.backend: DeltaStoreBackend = backend if backend is not None else InMemoryDeltaBackend()
+        self._use_native = use_native
+        self.backend: DeltaStoreBackend = (
+            backend if backend is not None else InMemoryDeltaBackend(use_native=use_native)
+        )
         self.checkpoint_id: str = f"{config.run_id}:{config.branch}:step-0"
         self.is_coordinator: bool = config.rank == 0
         self._step_counter: int = 0
@@ -401,6 +477,12 @@ class EpochForkStorageWriter:
         self._last_checkpoint_id: Optional[str] = None
         self.total_raw_bytes: int = 0
         self.total_stored_bytes: int = 0
+
+    @property
+    def using_native(self) -> bool:
+        if hasattr(self.backend, "using_native"):
+            return bool(getattr(self.backend, "using_native"))
+        return _get_native(self._use_native) is not None
 
     @classmethod
     def validate_checkpoint_id(cls, checkpoint_id: Any) -> bool:
@@ -529,13 +611,23 @@ class EpochForkStorageReader:
         config: DcpStorageConfig,
         *,
         backend: Optional[DeltaStoreBackend] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
-        self.backend: DeltaStoreBackend = backend if backend is not None else InMemoryDeltaBackend()
+        self._use_native = use_native
+        self.backend: DeltaStoreBackend = (
+            backend if backend is not None else InMemoryDeltaBackend(use_native=use_native)
+        )
         self.checkpoint_id: str = f"{config.run_id}:{config.branch}:step-0"
         self.is_coordinator: bool = config.rank == 0
         self.metadata: Optional[DcpMetadata] = None
+
+    @property
+    def using_native(self) -> bool:
+        if hasattr(self.backend, "using_native"):
+            return bool(getattr(self.backend, "using_native"))
+        return _get_native(self._use_native) is not None
 
     @classmethod
     def validate_checkpoint_id(cls, checkpoint_id: Any) -> bool:

@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -132,6 +133,7 @@ class VerlRolloutLineageAdapter:
         config: Optional[VerlAdapterConfig] = None,
         *,
         on_alert: Optional[Callable[[RolloutAlert], None]] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         self.config = config if config is not None else VerlAdapterConfig()
         self.config.validate()
@@ -142,6 +144,20 @@ class VerlRolloutLineageAdapter:
         self._reward_hist: deque[float] = deque(maxlen=self.config.window_size)
         self._kl_hist: deque[float] = deque(maxlen=self.config.window_size)
         self.alerts: list[RolloutAlert] = []
+        native = _get_native(use_native)
+        self._native_buffer: Any = (
+            native.NativePolicyReplayBuffer(
+                self.config.buffer_capacity,
+                self.config.max_staleness_steps,
+                self.config.kl_spike_threshold,
+            )
+            if native is not None
+            else None
+        )
+
+    @property
+    def using_native(self) -> bool:
+        return self._native_buffer is not None
 
     @staticmethod
     def _compute_mean_kl(
@@ -219,6 +235,21 @@ class VerlRolloutLineageAdapter:
                 metadata=dict(metadata or {}),
             )
             self._buffer.append(rec)
+            if (
+                self._native_buffer is not None
+                and math.isfinite(rec.reward)
+                and math.isfinite(kl_val)
+            ):
+                group_id = int(rec.metadata.get("group_id", rec.prompt_id))
+                u32_tokens = [int(t) for t in rec.response_tokens if 0 <= int(t) <= 0xFFFF_FFFF]
+                self._native_buffer.push_rollout(
+                    max(0, rec.prompt_id),
+                    max(0, group_id),
+                    max(0, rec.policy_step),
+                    rec.reward,
+                    kl_val,
+                    u32_tokens,
+                )
 
             # 1. Staleness alert
             if staleness > self.config.max_staleness_steps:
@@ -347,6 +378,85 @@ class VerlRolloutLineageAdapter:
             evicted = before - len(self._buffer)
         record_event("verl", "evict_stale", f"step={current_step} evicted={evicted}")
         return evicted
+
+    def sample_grpo_batch(
+        self,
+        max_items: int,
+        *,
+        current_policy_version: int,
+    ) -> list[dict[str, Any]]:
+        """Samples GRPO rollouts with group-normalized advantages via native Rust buffer or Python fallback."""
+        check_invariant("verl", max_items >= 1, f"max_items must be >= 1, got {max_items}")
+        with self._lock:
+            if self._native_buffer is not None:
+                return [
+                    dict(item)
+                    for item in self._native_buffer.sample_grpo_batch(
+                        int(max_items), max(0, int(current_policy_version))
+                    )
+                ]
+            fresh = [
+                r
+                for r in self._buffer
+                if 0 <= r.staleness_at(current_policy_version) <= self.config.max_staleness_steps
+            ]
+            by_group: dict[int, list[RolloutRecord]] = {}
+            for r in fresh:
+                gid = int(r.metadata.get("group_id", r.prompt_id))
+                by_group.setdefault(gid, []).append(r)
+            out: list[dict[str, Any]] = []
+            for gid, grp in by_group.items():
+                rewards = [r.reward for r in grp]
+                mean_r = sum(rewards) / len(rewards)
+                var_r = sum((x - mean_r) ** 2 for x in rewards) / len(rewards)
+                std_r = math.sqrt(var_r)
+                for r in grp:
+                    adv = (r.reward - mean_r) / std_r if std_r > 1e-8 else 0.0
+                    out.append(
+                        {
+                            "prompt_id": r.prompt_id,
+                            "group_id": gid,
+                            "policy_version": r.policy_step,
+                            "reward": r.reward,
+                            "advantage": adv,
+                            "kl_div": r.kl_divergence,
+                            "tokens": list(r.response_tokens),
+                        }
+                    )
+                    if len(out) >= max_items:
+                        return out
+            return out
+
+    def diagnose_anomaly(self, step: int) -> dict[str, Any]:
+        """Diagnoses RL KL explosions / reward-hacking anomalies using Rust `epochfork-rl` when available."""
+        with self._lock:
+            if self._native_buffer is not None:
+                return dict(self._native_buffer.diagnose_anomaly(max(0, int(step))))
+            kl_alerts = [a for a in self.alerts if a.kind == "kl_spike"]
+            rh_alerts = [a for a in self.alerts if a.kind == "reward_hacking"]
+            chosen = kl_alerts or rh_alerts
+            if chosen:
+                suspect_prompts = sorted({a.prompt_id for a in chosen})
+                min_policy = min(a.policy_step for a in chosen)
+                kind = "kl_explosion" if kl_alerts else "reward_hacking"
+                return {
+                    "detected": True,
+                    "anomaly": kind,
+                    "trigger_step": int(step),
+                    "suspect_prompt_ids": suspect_prompts,
+                    "suspect_group_ids": suspect_prompts,
+                    "recommended_rollback_step": max(0, min_policy - 1),
+                    "summary": chosen[-1].detail,
+                }
+            return {
+                "detected": False,
+                "anomaly": None,
+                "trigger_step": int(step),
+                "suspect_prompt_ids": [],
+                "suspect_group_ids": [],
+                "recommended_rollback_step": int(step),
+                "summary": "healthy",
+            }
 
     def export_lineage_manifest(self) -> dict[str, Any]:
         with self._lock:

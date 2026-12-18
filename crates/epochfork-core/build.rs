@@ -78,6 +78,7 @@ fn compile_unit(
     let mut cmd = Command::new(zig);
     cmd.args([
         "build-lib",
+        "-fllvm",
         "-target",
         zig_target,
         &format!("-mcpu={mcpu}"),
@@ -109,7 +110,7 @@ fn main() {
         .expect("workspace root");
     let kernel_src = workspace_root.join("kernels").join("cpu-x64").join("src");
 
-    for file in ["root.zig", "avx2.zig", "avx512.zig"] {
+    for file in ["root.zig", "avx2.zig", "avx512.zig", "fast_v2.zig"] {
         println!("cargo:rerun-if-changed={}", kernel_src.join(file).display());
     }
     println!("cargo:rerun-if-env-changed=ZIG");
@@ -146,6 +147,7 @@ fn main() {
         ("epochfork_k_avx2", "x86_64_v3", "avx2.zig"),
         ("epochfork_k_avx512", "x86_64_v4", "avx512.zig"),
         ("epochfork_k_core", "x86_64", "root.zig"),
+        ("epochfork_k_fast_v2", "x86_64", "fast_v2.zig"),
     ];
 
     for (lib_name, mcpu, src_file) in units {
@@ -171,4 +173,5 @@ fn main() {
     println!("cargo:rustc-link-lib=static=epochfork_k_core");
     println!("cargo:rustc-link-lib=static=epochfork_k_avx2");
     println!("cargo:rustc-link-lib=static=epochfork_k_avx512");
+    println!("cargo:rustc-link-lib=static=epochfork_k_fast_v2");
 }

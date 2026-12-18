@@ -10,11 +10,16 @@ crate-type = ["cdylib"]
 
 [dependencies]
 epochfork-core.workspace = true
+epochfork-codec.workspace = true
 epochfork-store.workspace = true
 epochfork-cuda.workspace = true
 epochfork-pack.workspace = true
+epochfork-curriculum.workspace = true
 epochfork-ckpt.workspace = true
+epochfork-dist-ckpt.workspace = true
+epochfork-rl.workspace = true
 epochfork-lineage.workspace = true
+epochfork-forensics.workspace = true
 epochfork-net.workspace = true
 pyo3.workspace = true
 hex.workspace = true

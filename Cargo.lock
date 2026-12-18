@@ -455,11 +455,16 @@ name = "epochfork-py"
 version = "0.1.0"
 dependencies = [
  "epochfork-ckpt",
+ "epochfork-codec",
  "epochfork-core",
  "epochfork-cuda",
+ "epochfork-curriculum",
+ "epochfork-dist-ckpt",
+ "epochfork-forensics",
  "epochfork-lineage",
  "epochfork-net",
  "epochfork-pack",
+ "epochfork-rl",
  "epochfork-store",
  "hex",
  "pyo3",

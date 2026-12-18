@@ -325,3 +325,527 @@ impl EpochForkGpuKernels {
             .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
     }
 }
+
+/// Validates that no non-zero output device pointer aliases another output or any non-zero input
+/// device pointer (`__restrict__` CUDA contract).
+fn validate_no_output_aliasing(
+    op: &'static str,
+    outputs: &[CuDevicePtr],
+    inputs: &[CuDevicePtr],
+) -> Result<(), CudaError> {
+    for (i, &out) in outputs.iter().enumerate() {
+        if out == 0 {
+            continue;
+        }
+        for &other_out in &outputs[i + 1..] {
+            if other_out != 0 && out == other_out {
+                return Err(CudaError::InvalidArg(format!(
+                    "{op} output pointers must not alias each other"
+                )));
+            }
+        }
+        for &inp in inputs {
+            if inp != 0 && out == inp {
+                return Err(CudaError::InvalidArg(format!(
+                    "{op} output pointers must not alias input pointers"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// High-level safe wrappers around EpochFork's v2 multi-SM CUDA fatbin (`epochfork_v2_kernels.fatbin`).
+pub struct EpochForkGpuKernelsV2 {
+    ctx: Arc<CudaContextHandle>,
+    _module: CudaModule,
+    f_unpack_u16_vec4_to_i64: CudaFunction,
+    f_unpack_u20_to_i64: CudaFunction,
+    f_unpack_u32_to_i64: CudaFunction,
+    f_build_varlen_sft_cp: CudaFunction,
+    f_delta_encode_fp16: CudaFunction,
+    f_delta_decode_fp16: CudaFunction,
+    f_delta_encode_fp32: CudaFunction,
+    f_delta_decode_fp32: CudaFunction,
+    f_delta_encode_fp8: CudaFunction,
+    f_delta_decode_fp8: CudaFunction,
+}
+
+impl EpochForkGpuKernelsV2 {
+    pub fn load_from_bytes(ctx: Arc<CudaContextHandle>, fatbin: &[u8]) -> Result<Self, CudaError> {
+        let module = ctx.load_module_data(fatbin)?;
+        let f_unpack_u16_vec4_to_i64 = module.function("epfk_v2_unpack_u16_vec4_to_i64")?;
+        let f_unpack_u20_to_i64 = module.function("epfk_v2_unpack_u20_to_i64")?;
+        let f_unpack_u32_to_i64 = module.function("epfk_v2_unpack_u32_to_i64")?;
+        let f_build_varlen_sft_cp = module.function("epfk_v2_build_varlen_sft_cp")?;
+        let f_delta_encode_fp16 = module.function("epfk_v2_delta_encode_fp16_gpu")?;
+        let f_delta_decode_fp16 = module.function("epfk_v2_delta_decode_fp16_gpu")?;
+        let f_delta_encode_fp32 = module.function("epfk_v2_delta_encode_fp32_gpu")?;
+        let f_delta_decode_fp32 = module.function("epfk_v2_delta_decode_fp32_gpu")?;
+        let f_delta_encode_fp8 = module.function("epfk_v2_delta_encode_fp8_gpu")?;
+        let f_delta_decode_fp8 = module.function("epfk_v2_delta_decode_fp8_gpu")?;
+        Ok(Self {
+            ctx,
+            _module: module,
+            f_unpack_u16_vec4_to_i64,
+            f_unpack_u20_to_i64,
+            f_unpack_u32_to_i64,
+            f_build_varlen_sft_cp,
+            f_delta_encode_fp16,
+            f_delta_decode_fp16,
+            f_delta_encode_fp32,
+            f_delta_decode_fp32,
+            f_delta_encode_fp8,
+            f_delta_decode_fp8,
+        })
+    }
+
+    pub fn load_from_file(
+        ctx: Arc<CudaContextHandle>,
+        path: impl AsRef<Path>,
+    ) -> Result<Self, CudaError> {
+        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+            CudaError::DriverUnavailable(format!(
+                "failed to read CUDA v2 fatbin '{}': {e}",
+                path.as_ref().display()
+            ))
+        })?;
+        Self::load_from_bytes(ctx, &bytes)
+    }
+
+    pub fn context(&self) -> &Arc<CudaContextHandle> {
+        &self.ctx
+    }
+
+    /// Launches vectorized `epfk_v2_unpack_u16_vec4_to_i64` (8x u16 -> 8x i64 per uint4) on `stream`.
+    ///
+    /// # Safety
+    /// `src_dptr` and `dst_dptr` must be valid, non-overlapping device buffers for at least `n`
+    /// `u16` and `i64` elements respectively.
+    pub unsafe fn unpack_u16_vec4_to_i64(
+        &self,
+        stream: &CudaStream,
+        mut src_dptr: CuDevicePtr,
+        mut dst_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("src_dptr", src_dptr, 2)?;
+        validate_device_ptr("dst_dptr", dst_dptr, 8)?;
+        validate_no_output_aliasing("unpack_u16_vec4_to_i64", &[dst_dptr], &[src_dptr])?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 3] = [
+            &mut src_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut dst_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_unpack_u16_vec4_to_i64
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches `epfk_v2_unpack_u20_to_i64` (20-bit packed tokens -> `i64`) on `stream`.
+    ///
+    /// # Safety
+    /// `src_dptr` must be valid for at least `(n * 5).div_ceil(2)` bytes and `dst_dptr` for `n` `i64`s.
+    pub unsafe fn unpack_u20_to_i64(
+        &self,
+        stream: &CudaStream,
+        mut src_dptr: CuDevicePtr,
+        mut dst_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("src_dptr", src_dptr, 1)?;
+        validate_device_ptr("dst_dptr", dst_dptr, 8)?;
+        validate_no_output_aliasing("unpack_u20_to_i64", &[dst_dptr], &[src_dptr])?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n.div_ceil(2), block)?;
+        let mut params: [*mut c_void; 3] = [
+            &mut src_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut dst_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_unpack_u20_to_i64
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches vectorized `epfk_v2_unpack_u32_to_i64` (4x u32 -> 4x i64 per uint4) on `stream`.
+    ///
+    /// # Safety
+    /// `src_dptr` and `dst_dptr` must be valid, non-overlapping device buffers for at least `n`
+    /// `u32` and `i64` elements respectively.
+    pub unsafe fn unpack_u32_to_i64(
+        &self,
+        stream: &CudaStream,
+        mut src_dptr: CuDevicePtr,
+        mut dst_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("src_dptr", src_dptr, 4)?;
+        validate_device_ptr("dst_dptr", dst_dptr, 8)?;
+        validate_no_output_aliasing("unpack_u32_to_i64", &[dst_dptr], &[src_dptr])?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 3] = [
+            &mut src_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut dst_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_unpack_u32_to_i64
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches GPU-side Ordered-Float FP16 ZigZag delta + 2-byte-plane split (`out_hi`, `out_lo`).
+    ///
+    /// # Safety
+    /// All device pointers must be valid for at least `n` elements and obey `__restrict__` non-aliasing.
+    pub unsafe fn delta_encode_fp16_gpu(
+        &self,
+        stream: &CudaStream,
+        mut cur_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_hi_dptr: CuDevicePtr,
+        mut out_lo_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("cur_dptr", cur_dptr, 2)?;
+        validate_device_ptr("base_dptr", base_dptr, 2)?;
+        validate_device_ptr("out_hi_dptr", out_hi_dptr, 1)?;
+        validate_device_ptr("out_lo_dptr", out_lo_dptr, 1)?;
+        validate_no_output_aliasing(
+            "delta_encode_fp16_gpu",
+            &[out_hi_dptr, out_lo_dptr],
+            &[cur_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 5] = [
+            &mut cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_hi_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_lo_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_delta_encode_fp16
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Inverse GPU-side Ordered-Float FP16 ZigZag delta reconstruction.
+    ///
+    /// # Safety
+    /// All device pointers must be valid for at least `n` elements and obey `__restrict__` non-aliasing.
+    pub unsafe fn delta_decode_fp16_gpu(
+        &self,
+        stream: &CudaStream,
+        mut in_hi_dptr: CuDevicePtr,
+        mut in_lo_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_cur_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("in_hi_dptr", in_hi_dptr, 1)?;
+        validate_device_ptr("in_lo_dptr", in_lo_dptr, 1)?;
+        validate_device_ptr("base_dptr", base_dptr, 2)?;
+        validate_device_ptr("out_cur_dptr", out_cur_dptr, 2)?;
+        validate_no_output_aliasing(
+            "delta_decode_fp16_gpu",
+            &[out_cur_dptr],
+            &[in_hi_dptr, in_lo_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 5] = [
+            &mut in_hi_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut in_lo_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_delta_decode_fp16
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches GPU-side Ordered-Float FP32 ZigZag delta + 4-byte-plane split (`p3`, `p2`, `p1`, `p0`).
+    ///
+    /// # Safety
+    /// All device pointers must be valid for at least `n` elements and obey `__restrict__` non-aliasing.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_encode_fp32_gpu(
+        &self,
+        stream: &CudaStream,
+        mut cur_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_p3_dptr: CuDevicePtr,
+        mut out_p2_dptr: CuDevicePtr,
+        mut out_p1_dptr: CuDevicePtr,
+        mut out_p0_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("cur_dptr", cur_dptr, 4)?;
+        validate_device_ptr("base_dptr", base_dptr, 4)?;
+        validate_device_ptr("out_p3_dptr", out_p3_dptr, 1)?;
+        validate_device_ptr("out_p2_dptr", out_p2_dptr, 1)?;
+        validate_device_ptr("out_p1_dptr", out_p1_dptr, 1)?;
+        validate_device_ptr("out_p0_dptr", out_p0_dptr, 1)?;
+        validate_no_output_aliasing(
+            "delta_encode_fp32_gpu",
+            &[out_p3_dptr, out_p2_dptr, out_p1_dptr, out_p0_dptr],
+            &[cur_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 7] = [
+            &mut cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_p3_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_p2_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_p1_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_p0_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_delta_encode_fp32
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Inverse GPU-side Ordered-Float FP32 ZigZag delta reconstruction.
+    ///
+    /// # Safety
+    /// All device pointers must be valid for at least `n` elements and obey `__restrict__` non-aliasing.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_decode_fp32_gpu(
+        &self,
+        stream: &CudaStream,
+        mut in_p3_dptr: CuDevicePtr,
+        mut in_p2_dptr: CuDevicePtr,
+        mut in_p1_dptr: CuDevicePtr,
+        mut in_p0_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_cur_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("in_p3_dptr", in_p3_dptr, 1)?;
+        validate_device_ptr("in_p2_dptr", in_p2_dptr, 1)?;
+        validate_device_ptr("in_p1_dptr", in_p1_dptr, 1)?;
+        validate_device_ptr("in_p0_dptr", in_p0_dptr, 1)?;
+        validate_device_ptr("base_dptr", base_dptr, 4)?;
+        validate_device_ptr("out_cur_dptr", out_cur_dptr, 4)?;
+        validate_no_output_aliasing(
+            "delta_decode_fp32_gpu",
+            &[out_cur_dptr],
+            &[in_p3_dptr, in_p2_dptr, in_p1_dptr, in_p0_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 7] = [
+            &mut in_p3_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut in_p2_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut in_p1_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut in_p0_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_delta_decode_fp32
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches GPU-side FP8 (E4M3 / E5M2) ordered ZigZag delta encode with optional warp-ballot
+    /// non-zero block counter (`out_nonzero_blocks_dptr == 0` disables atomic counting).
+    ///
+    /// # Safety
+    /// All non-null device pointers must be valid for at least `n` bytes (or 4 bytes for
+    /// `out_nonzero_blocks_dptr`) and obey `__restrict__` non-aliasing.
+    pub unsafe fn delta_encode_fp8_gpu(
+        &self,
+        stream: &CudaStream,
+        mut cur_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_delta_dptr: CuDevicePtr,
+        mut n: u64,
+        mut out_nonzero_blocks_dptr: CuDevicePtr,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("cur_dptr", cur_dptr, 1)?;
+        validate_device_ptr("base_dptr", base_dptr, 1)?;
+        validate_device_ptr("out_delta_dptr", out_delta_dptr, 1)?;
+        if out_nonzero_blocks_dptr != 0 {
+            validate_device_ptr("out_nonzero_blocks_dptr", out_nonzero_blocks_dptr, 4)?;
+        }
+        validate_no_output_aliasing(
+            "delta_encode_fp8_gpu",
+            &[out_delta_dptr, out_nonzero_blocks_dptr],
+            &[cur_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 5] = [
+            &mut cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_delta_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+            &mut out_nonzero_blocks_dptr as *mut CuDevicePtr as *mut c_void,
+        ];
+        self.f_delta_encode_fp8
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Inverse GPU-side FP8 (E4M3 / E5M2) ordered ZigZag delta reconstruction.
+    ///
+    /// # Safety
+    /// All device pointers must be valid for at least `n` bytes and obey `__restrict__` non-aliasing.
+    pub unsafe fn delta_decode_fp8_gpu(
+        &self,
+        stream: &CudaStream,
+        mut in_delta_dptr: CuDevicePtr,
+        mut base_dptr: CuDevicePtr,
+        mut out_cur_dptr: CuDevicePtr,
+        mut n: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 {
+            return Ok(());
+        }
+        validate_device_ptr("in_delta_dptr", in_delta_dptr, 1)?;
+        validate_device_ptr("base_dptr", base_dptr, 1)?;
+        validate_device_ptr("out_cur_dptr", out_cur_dptr, 1)?;
+        validate_no_output_aliasing(
+            "delta_decode_fp8_gpu",
+            &[out_cur_dptr],
+            &[in_delta_dptr, base_dptr],
+        )?;
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(n, block)?;
+        let mut params: [*mut c_void; 4] = [
+            &mut in_delta_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut base_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_cur_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n as *mut u64 as *mut c_void,
+        ];
+        self.f_delta_decode_fp8
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+
+    /// Launches `epfk_v2_build_varlen_sft_cp` (fused varlen positions/doc slots + SFT loss mask
+    /// bitmap + Context Parallelism zig-zag Ring-Attention token/label slicing).
+    ///
+    /// Optional pointers (`loss_mask_bitmap_dptr`, `in_tokens_dptr`, `out_loss_mask_dptr`,
+    /// `out_cp_tokens_dptr`, `out_cp_labels_dptr`) may be `0` (`nullptr`).
+    ///
+    /// # Safety
+    /// Non-null device pointers must cover their respective `total_tokens` / `local_tokens` /
+    /// `n_docs + 1` spans and obey `__restrict__` non-aliasing.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn build_varlen_sft_cp(
+        &self,
+        stream: &CudaStream,
+        mut cu_seqlens_dptr: CuDevicePtr,
+        mut n_docs: u32,
+        mut loss_mask_bitmap_dptr: CuDevicePtr,
+        mut in_tokens_dptr: CuDevicePtr,
+        mut out_pos_ids_dptr: CuDevicePtr,
+        mut out_doc_slots_dptr: CuDevicePtr,
+        mut out_loss_mask_dptr: CuDevicePtr,
+        mut out_cp_tokens_dptr: CuDevicePtr,
+        mut out_cp_labels_dptr: CuDevicePtr,
+        mut total_tokens: u32,
+        mut cp_rank: u32,
+        mut cp_size: u32,
+    ) -> Result<(), CudaError> {
+        if total_tokens == 0 {
+            return Ok(());
+        }
+        if n_docs > i32::MAX as u32 {
+            return Err(CudaError::InvalidArg(format!(
+                "build_varlen_sft_cp n_docs ({n_docs}) exceeds i32::MAX ({})",
+                i32::MAX
+            )));
+        }
+        if total_tokens > i32::MAX as u32 {
+            return Err(CudaError::InvalidArg(format!(
+                "build_varlen_sft_cp total_tokens ({total_tokens}) exceeds i32::MAX ({})",
+                i32::MAX
+            )));
+        }
+        let local_tokens: u64 = if cp_size > 1 {
+            if cp_rank >= cp_size {
+                return Err(CudaError::InvalidArg(format!(
+                    "build_varlen_sft_cp cp_rank ({cp_rank}) >= cp_size ({cp_size})"
+                )));
+            }
+            let num_chunks = (cp_size as u64) << 1;
+            let chunk_len = (total_tokens as u64) / num_chunks;
+            chunk_len << 1
+        } else {
+            total_tokens as u64
+        };
+        if local_tokens == 0 {
+            return Ok(());
+        }
+
+        if n_docs > 0 {
+            validate_device_ptr("cu_seqlens_dptr", cu_seqlens_dptr, 4)?;
+        }
+        validate_device_ptr("out_pos_ids_dptr", out_pos_ids_dptr, 8)?;
+        validate_device_ptr("out_doc_slots_dptr", out_doc_slots_dptr, 4)?;
+        if in_tokens_dptr != 0 {
+            validate_device_ptr("in_tokens_dptr", in_tokens_dptr, 8)?;
+        }
+        if out_cp_tokens_dptr != 0 {
+            validate_device_ptr("out_cp_tokens_dptr", out_cp_tokens_dptr, 8)?;
+        }
+        if out_cp_labels_dptr != 0 {
+            validate_device_ptr("out_cp_labels_dptr", out_cp_labels_dptr, 8)?;
+        }
+        validate_no_output_aliasing(
+            "build_varlen_sft_cp",
+            &[
+                out_pos_ids_dptr,
+                out_doc_slots_dptr,
+                out_loss_mask_dptr,
+                out_cp_tokens_dptr,
+                out_cp_labels_dptr,
+            ],
+            &[cu_seqlens_dptr, loss_mask_bitmap_dptr, in_tokens_dptr],
+        )?;
+
+        let block = DEFAULT_BLOCK_SIZE;
+        let grid = checked_grid_dim_1d(local_tokens, block)?;
+        let mut params: [*mut c_void; 12] = [
+            &mut cu_seqlens_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut n_docs as *mut u32 as *mut c_void,
+            &mut loss_mask_bitmap_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut in_tokens_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_pos_ids_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_doc_slots_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_loss_mask_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_cp_tokens_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut out_cp_labels_dptr as *mut CuDevicePtr as *mut c_void,
+            &mut total_tokens as *mut u32 as *mut c_void,
+            &mut cp_rank as *mut u32 as *mut c_void,
+            &mut cp_size as *mut u32 as *mut c_void,
+        ];
+        self.f_build_varlen_sft_cp
+            .launch((grid, 1, 1), (block, 1, 1), 0, stream, &mut params)
+    }
+}

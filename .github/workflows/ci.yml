@@ -1,0 +1,256 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-rust-zig-python:
+    name: Linux (Rust + Zig 0.17.1 + Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig 0.17.1 (SHA-256 verified)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, tarfile, urllib.request
+          from pathlib import Path
+
+          with urllib.request.urlopen("https://ziglang.org/download/index.json", timeout=60) as r:
+              idx = json.loads(r.read().decode("utf-8"))
+          entry = idx["0.17.1"]["x86_64-linux"]
+          url = entry["tarball"]
+          expected_sha = entry["shasum"]
+
+          zig_root = Path(os.environ["RUNNER_TEMP"]) / "zig-0.17.1"
+          zig_root.mkdir(parents=True, exist_ok=True)
+          archive = zig_root / "zig.tar.xz"
+
+          hasher = hashlib.sha256()
+          with urllib.request.urlopen(url, timeout=120) as resp, open(archive, "wb") as out:
+              while chunk := resp.read(65536):
+                  hasher.update(chunk)
+                  out.write(chunk)
+
+          actual_sha = hasher.hexdigest()
+          if actual_sha.lower() != expected_sha.lower():
+              raise RuntimeError(f"Zig 0.17.1 SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+
+          with tarfile.open(archive, "r:xz") as tf:
+              tf.extractall(zig_root, filter="tar")
+
+          zig_bins = list(zig_root.glob("zig-*/zig"))
+          assert zig_bins, f"zig binary not found under {zig_root}"
+          zig_dir = str(zig_bins[0].parent)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as gp:
+              gp.write(zig_dir + "\n")
+          print(f"Installed Zig 0.17.1 (sha256={actual_sha}) to {zig_dir}")
+          PY
+      - name: Verify Zig version
+        shell: bash
+        run: zig version
+
+      - name: Install Python build and test dependencies
+        shell: bash
+        run: python3 -m pip install --upgrade pip pytest "maturin>=1.7,<2.0" "numpy>=1.26"
+
+      - name: Run Zig x86-64 SIMD kernel unit tests
+        shell: bash
+        run: zig build test --summary all
+
+      - name: Cross-compile Zig ARM64 NEON/SVE2 kernels
+        shell: bash
+        run: (cd kernels/cpu-arm64 && zig build -Doptimize=ReleaseFast)
+
+      - name: Cargo check workspace (warnings denied, strict invariants)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          EPOCHFORK_INVARIANT_MODE: strict
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo test workspace (strict invariants)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          EPOCHFORK_INVARIANT_MODE: strict
+        run: cargo test --workspace --exclude epochfork-py -- --test-threads=4
+
+      - name: Cargo test scalar backend parity
+        shell: bash
+        env:
+          EPOCHFORK_BACKEND: scalar
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p epochfork-core -p epochfork-codec -p epochfork-cuda
+
+      - name: Build CLI release, run doctor, and verify scalar-vs-auto bench parity
+        shell: bash
+        run: |
+          cargo build --release -p epochfork-cli
+          ./target/release/epochfork doctor --json > /tmp/doctor.json
+          EPOCHFORK_BACKEND=auto ./target/release/epochfork bench --elems 65536 --iters 4 --json > /tmp/bench_auto.json
+          EPOCHFORK_BACKEND=scalar ./target/release/epochfork bench --elems 65536 --iters 4 --json > /tmp/bench_scalar.json
+          python3 - <<'PY'
+          import json
+          doctor = json.load(open("/tmp/doctor.json", encoding="utf-8"))
+          assert doctor["command"] == "doctor", doctor
+          auto = json.load(open("/tmp/bench_auto.json", encoding="utf-8"))
+          scalar = json.load(open("/tmp/bench_scalar.json", encoding="utf-8"))
+          assert auto["crc32c"]["checksum"] == scalar["crc32c"]["checksum"], (auto, scalar)
+          assert auto["fast_feistel"]["acc"] == scalar["fast_feistel"]["acc"], (auto, scalar)
+          print("CLI doctor & scalar-vs-auto bench parity PASSED:", auto["cpu_simd_tier"])
+          PY
+
+      - name: Build and install Python wheel (maturin)
+        shell: bash
+        run: |
+          maturin build --release -m crates/epochfork-py/Cargo.toml --interpreter python3 --out dist
+          python3 -m pip install --force-reinstall dist/*.whl
+
+      - name: Run CPU-compatible Python native smoke test and Waves 1-9 pytest (normal & -O)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import tempfile
+          import epochfork
+          assert epochfork._NATIVE_AVAILABLE is True
+          info = epochfork.hw_info()
+          assert isinstance(info, dict) and "cpu_tier" in info
+          assert epochfork.crc32c(b"123456789") == 0xE3069283
+          base16 = bytes([0x80, 0x3F] * 64)
+          cur16 = bytes([0x81, 0x3F] * 64)
+          assert epochfork.delta_decode_bf16(epochfork.delta_encode_bf16(cur16, base16), base16) == cur16
+          base32 = bytes([0x00, 0x00, 0x80, 0x3F] * 64)
+          cur32 = bytes([0x01, 0x00, 0x80, 0x3F] * 64)
+          assert epochfork.delta_decode_fp32(epochfork.delta_encode_fp32(cur32, base32), base32) == cur32
+          with tempfile.TemporaryDirectory() as d:
+              store = epochfork.DatasetStore(d)
+              res = store.ingest_tokens("ci_v1", [[1, 2, 3, 4], [5, 6, 7, 8]])
+              assert res["kept_docs"] == 2
+          print("Native wheel CPU smoke test PASSED:", info)
+          PY
+          pytest tests/python/test_waves1_9_adapters.py tests/python/test_production_integrations.py -v
+          python3 -O -m pytest tests/python/test_waves1_9_adapters.py tests/python/test_production_integrations.py -v
+
+  windows-rust-zig:
+    name: Windows (Rust + Zig 0.17.1)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig 0.17.1 for Windows (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import hashlib, json, os, urllib.request, zipfile
+          from pathlib import Path
+
+          with urllib.request.urlopen("https://ziglang.org/download/index.json", timeout=60) as r:
+              idx = json.loads(r.read().decode("utf-8"))
+          entry = idx["0.17.1"]["x86_64-windows"]
+          url = entry["tarball"]
+          expected_sha = entry["shasum"]
+
+          zig_root = Path(os.environ["RUNNER_TEMP"]) / "zig-0.17.1"
+          zig_root.mkdir(parents=True, exist_ok=True)
+          archive = zig_root / "zig.zip"
+
+          hasher = hashlib.sha256()
+          with urllib.request.urlopen(url, timeout=120) as resp, open(archive, "wb") as out:
+              while chunk := resp.read(65536):
+                  hasher.update(chunk)
+                  out.write(chunk)
+
+          actual_sha = hasher.hexdigest()
+          if actual_sha.lower() != expected_sha.lower():
+              raise RuntimeError(f"Zig 0.17.1 SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+
+          with zipfile.ZipFile(archive, "r") as zf:
+              zf.extractall(zig_root)
+
+          zig_bins = list(zig_root.glob("zig-*/zig.exe"))
+          assert zig_bins, f"zig.exe not found under {zig_root}"
+          zig_dir = str(zig_bins[0].parent)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as gp:
+              gp.write(zig_dir + "\n")
+          print(f"Installed Zig 0.17.1 (sha256={actual_sha}) to {zig_dir}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Zig version
+        shell: pwsh
+        run: zig version
+
+      - name: Run Zig x86-64 SIMD kernel unit tests
+        shell: pwsh
+        run: zig build test --summary all
+
+      - name: Cargo check workspace (warnings denied)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo test workspace (strict invariants)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+          EPOCHFORK_INVARIANT_MODE: strict
+        run: cargo test --workspace --exclude epochfork-py -- --test-threads=2
+
+  pure-python-zero-dep:
+    name: Pure Python Zero-Dep (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest only
+        shell: bash
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run Waves 1-9 pure-Python adapter tests (normal & -O)
+        shell: bash
+        env:
+          PYTHONPATH: python
+        run: |
+          pytest -v tests/python/test_waves1_9_adapters.py
+          python -O -m pytest -v tests/python/test_waves1_9_adapters.py

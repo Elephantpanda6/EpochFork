@@ -1048,4 +1048,695 @@ mod tests {
         .validate()
         .is_err());
     }
+
+    #[tokio::test]
+    async fn loopback_s3_http_sigv4_range_coalescing_multipart_and_nvme_cache_e2e() {
+        use std::collections::{BTreeMap, HashMap};
+        use tokio::net::TcpStream;
+        use tokio::sync::oneshot;
+
+        struct LoopbackS3State {
+            objects: HashMap<String, Vec<u8>>,
+            uploads: HashMap<String, (String, BTreeMap<u32, (String, Vec<u8>)>)>,
+            next_upload_seq: u64,
+            get_range_requests: usize,
+            verified_sigv4_requests: usize,
+            rejected_sigv4_requests: usize,
+        }
+
+        fn parse_query_pairs(query: &str) -> Vec<(&str, &str)> {
+            if query.is_empty() {
+                return Vec::new();
+            }
+            query
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|pair| match pair.split_once('=') {
+                    Some((k, v)) => (k, v),
+                    None => (pair, ""),
+                })
+                .collect()
+        }
+
+        fn verify_sigv4_request(
+            creds: &SigV4Credentials,
+            method: &str,
+            path: &str,
+            query_pairs: &[(&str, &str)],
+            headers: &HashMap<String, String>,
+            body: &[u8],
+        ) -> bool {
+            let Some(auth) = headers.get("authorization") else {
+                return false;
+            };
+            if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+                return false;
+            }
+            let Some(host) = headers.get("host") else {
+                return false;
+            };
+            let Some(amz_date) = headers.get("x-amz-date") else {
+                return false;
+            };
+            let Some(content_sha) = headers.get("x-amz-content-sha256") else {
+                return false;
+            };
+            if content_sha != &sha256_hex(body) {
+                return false;
+            }
+            if let Some(ref expected_tok) = creds.session_token {
+                if headers.get("x-amz-security-token") != Some(expected_tok) {
+                    return false;
+                }
+            }
+
+            let Some(signed_part) = auth
+                .split("SignedHeaders=")
+                .nth(1)
+                .and_then(|s| s.split(',').next())
+            else {
+                return false;
+            };
+
+            let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+            for hdr_name in signed_part.split(';') {
+                let Some(val) = headers.get(hdr_name) else {
+                    return false;
+                };
+                if !matches!(
+                    hdr_name,
+                    "host" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token"
+                ) {
+                    extra_headers.push((hdr_name, val.as_str()));
+                }
+            }
+
+            let Ok(expected_headers) = sign_request(
+                creds,
+                method,
+                host,
+                path,
+                query_pairs,
+                &extra_headers,
+                body,
+                amz_date,
+            ) else {
+                return false;
+            };
+
+            expected_headers
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .map(|(_, v)| v == auth)
+                .unwrap_or(false)
+        }
+
+        async fn read_http_request(
+            sock: &mut TcpStream,
+        ) -> Result<(String, String, HashMap<String, String>, Vec<u8>), String> {
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let n = sock
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| format!("read header error: {e}"))?;
+                if n == 0 {
+                    return Err("EOF before HTTP header terminator".into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+
+            let header_str = std::str::from_utf8(&buf[..header_end])
+                .map_err(|e| format!("non-UTF-8 request headers: {e}"))?;
+            let mut lines = header_str.split("\r\n");
+            let req_line = lines.next().ok_or_else(|| "empty request line".to_string())?;
+            let mut parts = req_line.split_whitespace();
+            let method = parts
+                .next()
+                .ok_or_else(|| "missing HTTP method".to_string())?
+                .to_string();
+            let target = parts
+                .next()
+                .ok_or_else(|| "missing HTTP target".to_string())?
+                .to_string();
+
+            let mut headers = HashMap::new();
+            for line in lines {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+
+            let content_length = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let total_needed = header_end + 4 + content_length;
+            while buf.len() < total_needed {
+                let n = sock
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| format!("read body error: {e}"))?;
+                if n == 0 {
+                    return Err("EOF before full HTTP body".into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+
+            let body = buf[header_end + 4..total_needed].to_vec();
+            Ok((method, target, headers, body))
+        }
+
+        fn build_signed_wire_request(
+            method: &str,
+            host: &str,
+            path_and_query: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+        ) -> Vec<u8> {
+            let mut has_host = false;
+            let mut has_content_length = false;
+            let mut has_connection = false;
+            for (k, _) in headers {
+                let lower = k.to_ascii_lowercase();
+                if lower == "host" {
+                    has_host = true;
+                } else if lower == "content-length" {
+                    has_content_length = true;
+                } else if lower == "connection" {
+                    has_connection = true;
+                }
+            }
+            let mut req = Vec::with_capacity(256 + body.len());
+            req.extend_from_slice(format!("{method} {path_and_query} HTTP/1.1\r\n").as_bytes());
+            if !has_host {
+                req.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
+            }
+            if !has_content_length && (!body.is_empty() || method == "POST" || method == "PUT") {
+                req.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+            }
+            for (k, v) in headers {
+                req.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+            }
+            if !has_connection {
+                req.extend_from_slice(b"Connection: close\r\n");
+            }
+            req.extend_from_slice(b"\r\n");
+            req.extend_from_slice(body);
+            req
+        }
+
+        let _fp_guard = FailpointTestGuard::acquire();
+        let tmp = TempTestDir::new("loopback_s3_e2e");
+
+        let creds = SigV4Credentials {
+            access_key_id: "AKIAEPOCHFORKLOOPBACK".into(),
+            secret_access_key: "epochfork-loopback-secret-key-0123456789".into(),
+            session_token: Some("loopback-sts-token".into()),
+            region: "us-east-1".into(),
+            service: "s3".into(),
+        };
+
+        let state = Arc::new(Mutex::new(LoopbackS3State {
+            objects: HashMap::new(),
+            uploads: HashMap::new(),
+            next_upload_seq: 1,
+            get_range_requests: 0,
+            verified_sigv4_requests: 0,
+            rejected_sigv4_requests: 0,
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let server_state = Arc::clone(&state);
+        let server_creds = creds.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((mut sock, _)) = accepted else {
+                            break;
+                        };
+                        let Ok((method, target, headers, body)) = read_http_request(&mut sock).await else {
+                            continue;
+                        };
+                        let (path, query_str) = match target.split_once('?') {
+                            Some((p, q)) => (p, q),
+                            None => (target.as_str(), ""),
+                        };
+                        let query_pairs = parse_query_pairs(query_str);
+                        let sig_ok = verify_sigv4_request(
+                            &server_creds,
+                            &method,
+                            path,
+                            &query_pairs,
+                            &headers,
+                            &body,
+                        );
+
+                        let response: Vec<u8> = if !sig_ok {
+                            let mut st = server_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.rejected_sigv4_requests += 1;
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\nAccessDenied\n".to_vec()
+                        } else {
+                            let mut st = server_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.verified_sigv4_requests += 1;
+                            let find_q = |name: &str| -> Option<&str> {
+                                query_pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+                            };
+
+                            match method.as_str() {
+                                "PUT" => {
+                                    if let (Some(part_str), Some(upload_id)) =
+                                        (find_q("partNumber"), find_q("uploadId"))
+                                    {
+                                        if let (Ok(part_num), Some((up_path, parts))) =
+                                            (part_str.parse::<u32>(), st.uploads.get_mut(upload_id))
+                                        {
+                                            if up_path == path {
+                                                let etag =
+                                                    format!("\"{}\"", &sha256_hex(&body)[..32]);
+                                                parts.insert(part_num, (etag.clone(), body));
+                                                format!(
+                                                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                                )
+                                                .into_bytes()
+                                            } else {
+                                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                            }
+                                        } else {
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                        }
+                                    } else {
+                                        let etag = format!("\"{}\"", &sha256_hex(&body)[..32]);
+                                        st.objects.insert(path.to_string(), body);
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        )
+                                        .into_bytes()
+                                    }
+                                }
+                                "HEAD" => {
+                                    if let Some(obj) = st.objects.get(path) {
+                                        let etag = format!("\"{}\"", &sha256_hex(obj)[..32]);
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                                            obj.len()
+                                        )
+                                        .into_bytes()
+                                    } else {
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                    }
+                                }
+                                "GET" => {
+                                    if let Some(obj) = st.objects.get(path).cloned() {
+                                        let etag = format!("\"{}\"", &sha256_hex(&obj)[..32]);
+                                        if let Some(range_hdr) = headers.get("range") {
+                                            let parsed = range_hdr
+                                                .strip_prefix("bytes=")
+                                                .and_then(|s| s.split_once('-'))
+                                                .and_then(|(a, b)| {
+                                                    Some((
+                                                        a.parse::<usize>().ok()?,
+                                                        b.parse::<usize>().ok()?,
+                                                    ))
+                                                });
+                                            match parsed {
+                                                Some((start, end_inc))
+                                                    if start <= end_inc && end_inc < obj.len() =>
+                                                {
+                                                    st.get_range_requests += 1;
+                                                    let slice = &obj[start..=end_inc];
+                                                    let mut resp = format!(
+                                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_inc}/{}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                                                        obj.len(),
+                                                        slice.len()
+                                                    )
+                                                    .into_bytes();
+                                                    resp.extend_from_slice(slice);
+                                                    resp
+                                                }
+                                                _ => b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                                            }
+                                        } else {
+                                            let mut resp = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                                                obj.len()
+                                            )
+                                            .into_bytes();
+                                            resp.extend_from_slice(&obj);
+                                            resp
+                                        }
+                                    } else {
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                    }
+                                }
+                                "POST" => {
+                                    if find_q("uploads").is_some() {
+                                        let upload_id = format!("up-{}", st.next_upload_seq);
+                                        st.next_upload_seq += 1;
+                                        st.uploads.insert(
+                                            upload_id.clone(),
+                                            (path.to_string(), BTreeMap::new()),
+                                        );
+                                        let xml = format!(
+                                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                                        );
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                            xml.len()
+                                        )
+                                        .into_bytes()
+                                    } else if let Some(upload_id) = find_q("uploadId") {
+                                        if let Some((up_path, parts)) = st.uploads.remove(upload_id)
+                                        {
+                                            if up_path == path {
+                                                let part_count = parts.len();
+                                                let mut combined = Vec::new();
+                                                for (_, (_, part_bytes)) in parts {
+                                                    combined.extend_from_slice(&part_bytes);
+                                                }
+                                                let final_etag = format!(
+                                                    "\"{}-{part_count}\"",
+                                                    &sha256_hex(&combined)[..32]
+                                                );
+                                                st.objects.insert(path.to_string(), combined);
+                                                let xml = format!(
+                                                    "<CompleteMultipartUploadResult><ETag>{final_etag}</ETag></CompleteMultipartUploadResult>"
+                                                );
+                                                format!(
+                                                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                                    xml.len()
+                                                )
+                                                .into_bytes()
+                                            } else {
+                                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                            }
+                                        } else {
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                        }
+                                    } else {
+                                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                                    }
+                                }
+                                _ => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                            }
+                        };
+
+                        let _ = sock.write_all(&response).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let http_cfg = HttpRangeClientConfig::default();
+        let amz_date = current_amz_date();
+
+        // 1. Signed PUT /test-bucket/shards/s0.epfk over real loopback TCP HTTP/1.1.
+        let payload: Vec<u8> = (0..2048).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+        let put_path = "/test-bucket/shards/s0.epfk";
+        let put_headers = sign_request(
+            &creds,
+            "PUT",
+            &addr,
+            put_path,
+            &[],
+            &[],
+            &payload,
+            &amz_date,
+        )
+        .unwrap();
+        let put_req = build_put_part_request(&addr, put_path, &payload, &put_headers).unwrap();
+        let put_resp = send_http_request_plain(&addr, &put_req, &http_cfg)
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status, 200);
+        assert!(put_resp.header("etag").is_some());
+
+        // 2. Signed HEAD /test-bucket/shards/s0.epfk verifying Content-Length without body.
+        let head_headers =
+            sign_request(&creds, "HEAD", &addr, put_path, &[], &[], b"", &amz_date).unwrap();
+        let head_req = build_signed_wire_request("HEAD", &addr, put_path, &head_headers, b"");
+        let mut head_sock = TcpStream::connect(&addr).await.unwrap();
+        head_sock.write_all(&head_req).await.unwrap();
+        head_sock.flush().await.unwrap();
+        let mut head_raw = Vec::new();
+        head_sock.read_to_end(&mut head_raw).await.unwrap();
+        let head_text = std::str::from_utf8(&head_raw).unwrap();
+        assert!(
+            head_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected HEAD response: {head_text}"
+        );
+        assert!(head_text.contains(&format!("Content-Length: {}\r\n", payload.len())));
+        assert!(head_text.ends_with("\r\n\r\n"));
+
+        // 3. Coalesced Range-GET + NVMe tiered cache cold miss -> populate -> warm hit pass.
+        let cache = NvmeTieredCache::open(NvmeCacheConfig::new(tmp.path(), 64 * 1024)).unwrap();
+        let ranges = [
+            ByteRange::new(0, 64).unwrap(),
+            ByteRange::new(72, 140).unwrap(),
+            ByteRange::new(150, 220).unwrap(),
+            ByteRange::new(1000, 1128).unwrap(),
+        ];
+
+        // Cold pass: all 4 ranges miss NVMe cache.
+        let mut missed = Vec::new();
+        for &r in &ranges {
+            let ck = NvmeTieredCache::range_cache_key("shards/s0.epfk", r);
+            assert_eq!(cache.get(&ck).unwrap(), None);
+            missed.push(r);
+        }
+
+        // Coalesce 4 missed ranges (max_gap=32, max_span=512) -> 2 HTTP Range-GET spans:
+        // [0..220] and [1000..1128].
+        let groups = coalesce_ranges(&missed, 32, 512);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].span, ByteRange::new(0, 220).unwrap());
+        assert_eq!(groups[1].span, ByteRange::new(1000, 1128).unwrap());
+
+        let mut fetched_groups: Vec<(&CoalescedRange, Vec<u8>)> = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let range_hdr = group.span.to_http_range_header().unwrap();
+            let get_headers = sign_request(
+                &creds,
+                "GET",
+                &addr,
+                put_path,
+                &[],
+                &[("range", range_hdr.as_str())],
+                b"",
+                &amz_date,
+            )
+            .unwrap();
+            let get_req =
+                build_range_get_request(&addr, put_path, Some(group.span), &get_headers).unwrap();
+            let get_resp = send_http_request_plain(&addr, &get_req, &http_cfg)
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status, 206);
+            assert_eq!(get_resp.body.len(), group.span.len() as usize);
+            fetched_groups.push((group, get_resp.body));
+        }
+
+        let slices = scatter_coalesced_slices(ranges.len(), &fetched_groups).unwrap();
+        for (&r, slice) in ranges.iter().zip(slices.iter()) {
+            assert_eq!(
+                slice.as_slice(),
+                &payload[r.start as usize..r.end_exclusive as usize]
+            );
+            let ck = NvmeTieredCache::range_cache_key("shards/s0.epfk", r);
+            assert!(cache.put(&ck, slice).unwrap());
+        }
+        assert_eq!(
+            state.lock().unwrap_or_else(|e| e.into_inner()).get_range_requests,
+            2
+        );
+
+        // Warm pass: all 4 ranges hit NVMe cache with zero additional TCP Range-GETs!
+        for &r in &ranges {
+            let ck = NvmeTieredCache::range_cache_key("shards/s0.epfk", r);
+            let cached = cache.get(&ck).unwrap().expect("expected NVMe cache hit");
+            assert_eq!(
+                cached.as_slice(),
+                &payload[r.start as usize..r.end_exclusive as usize]
+            );
+        }
+        assert_eq!(
+            state.lock().unwrap_or_else(|e| e.into_inner()).get_range_requests,
+            2
+        );
+        let cache_stats = cache.stats().unwrap();
+        assert_eq!(cache_stats.misses, 4);
+        assert_eq!(cache_stats.hits, 4);
+        assert_eq!(cache_stats.writes, 4);
+        assert_eq!(cache_stats.entry_count, 4);
+
+        // 4. Full S3 Multipart Upload flow over loopback HTTP/1.1 with SigV4.
+        let mp_path = "/test-bucket/ckpts/step_10.epckpt";
+        let mp_payload: Vec<u8> = (0..1500).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+
+        // 4a. POST /bucket/key?uploads -> <UploadId>up-1</UploadId>
+        let init_headers = sign_request(
+            &creds,
+            "POST",
+            &addr,
+            mp_path,
+            &[("uploads", "")],
+            &[],
+            b"",
+            &amz_date,
+        )
+        .unwrap();
+        let init_req = build_signed_wire_request(
+            "POST",
+            &addr,
+            &format!("{mp_path}?uploads"),
+            &init_headers,
+            b"",
+        );
+        let init_resp = send_http_request_plain(&addr, &init_req, &http_cfg)
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status, 200);
+        let init_xml = std::str::from_utf8(&init_resp.body).unwrap();
+        let upload_id = init_xml
+            .split("<UploadId>")
+            .nth(1)
+            .and_then(|s| s.split("</UploadId>").next())
+            .expect("UploadId XML element")
+            .to_string();
+        assert_eq!(upload_id, "up-1");
+
+        // 4b. PUT /bucket/key?partNumber=N&uploadId=up-1 (3 parts: 512 + 512 + 476 bytes)
+        let mut complete_parts_xml = String::from("<CompleteMultipartUpload>");
+        for (idx, chunk) in mp_payload.chunks(512).enumerate() {
+            let part_num = (idx + 1).to_string();
+            let part_headers = sign_request(
+                &creds,
+                "PUT",
+                &addr,
+                mp_path,
+                &[
+                    ("partNumber", part_num.as_str()),
+                    ("uploadId", upload_id.as_str()),
+                ],
+                &[],
+                chunk,
+                &amz_date,
+            )
+            .unwrap();
+            let part_target = format!("{mp_path}?partNumber={part_num}&uploadId={upload_id}");
+            let part_req =
+                build_put_part_request(&addr, &part_target, chunk, &part_headers).unwrap();
+            let part_resp = send_http_request_plain(&addr, &part_req, &http_cfg)
+                .await
+                .unwrap();
+            assert_eq!(part_resp.status, 200);
+            let etag = part_resp.header("etag").expect("part ETag header");
+            complete_parts_xml.push_str(&format!(
+                "<Part><PartNumber>{part_num}</PartNumber><ETag>{etag}</ETag></Part>"
+            ));
+        }
+        complete_parts_xml.push_str("</CompleteMultipartUpload>");
+
+        // 4c. POST /bucket/key?uploadId=up-1 -> concatenates parts and stores final object
+        let complete_headers = sign_request(
+            &creds,
+            "POST",
+            &addr,
+            mp_path,
+            &[("uploadId", upload_id.as_str())],
+            &[],
+            complete_parts_xml.as_bytes(),
+            &amz_date,
+        )
+        .unwrap();
+        let complete_req = build_signed_wire_request(
+            "POST",
+            &addr,
+            &format!("{mp_path}?uploadId={upload_id}"),
+            &complete_headers,
+            complete_parts_xml.as_bytes(),
+        );
+        let complete_resp = send_http_request_plain(&addr, &complete_req, &http_cfg)
+            .await
+            .unwrap();
+        assert_eq!(complete_resp.status, 200);
+        let complete_xml = std::str::from_utf8(&complete_resp.body).unwrap();
+        assert!(complete_xml.contains("<CompleteMultipartUploadResult>"));
+
+        // 4d. Signed Range-GET spanning all 3 uploaded parts [480..1060]
+        let cross_range = ByteRange::new(480, 1060).unwrap();
+        let cross_hdr = cross_range.to_http_range_header().unwrap();
+        let verify_headers = sign_request(
+            &creds,
+            "GET",
+            &addr,
+            mp_path,
+            &[],
+            &[("range", cross_hdr.as_str())],
+            b"",
+            &amz_date,
+        )
+        .unwrap();
+        let verify_req =
+            build_range_get_request(&addr, mp_path, Some(cross_range), &verify_headers).unwrap();
+        let verify_resp = send_http_request_plain(&addr, &verify_req, &http_cfg)
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status, 206);
+        assert_eq!(verify_resp.body, &mp_payload[480..1060]);
+
+        // 5. Negative test: tampered SigV4 Authorization header must be rejected with 403.
+        let mut tampered_headers = sign_request(
+            &creds,
+            "GET",
+            &addr,
+            put_path,
+            &[],
+            &[("range", "bytes=0-15")],
+            b"",
+            &amz_date,
+        )
+        .unwrap();
+        if let Some((_, auth_val)) = tampered_headers
+            .iter_mut()
+            .find(|(k, _)| k == "authorization")
+        {
+            *auth_val = auth_val.replace("Signature=", "Signature=deadbeef");
+        }
+        let tampered_req = build_range_get_request(
+            &addr,
+            put_path,
+            Some(ByteRange::new(0, 16).unwrap()),
+            &tampered_headers,
+        )
+        .unwrap();
+        let tampered_resp = send_http_request_plain(&addr, &tampered_req, &http_cfg)
+            .await
+            .unwrap();
+        assert_eq!(tampered_resp.status, 403);
+
+        // Shut down loopback S3 server cleanly and assert verified request totals.
+        let _ = shutdown_tx.send(());
+        server.await.unwrap();
+
+        let final_state = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(final_state.verified_sigv4_requests, 10);
+        assert_eq!(final_state.rejected_sigv4_requests, 1);
+        assert_eq!(final_state.get_range_requests, 3);
+    }
 }

@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -101,6 +102,7 @@ class OnlineMadWatchdog:
         warmup: int = 8,
         window: int = 64,
         eps: float = 1e-6,
+        use_native: Optional[bool] = None,
     ) -> None:
         if spike_sigma <= 0.0 or not math.isfinite(spike_sigma):
             raise ValueError(f"spike_sigma must be > 0, got {spike_sigma}")
@@ -116,6 +118,34 @@ class OnlineMadWatchdog:
             "loss": deque(maxlen=window),
             "grad_norm": deque(maxlen=window),
         }
+        native = _get_native(use_native)
+        self._native_watchdog: Any = (
+            native.NativeMultiSignalWatchdog() if native is not None else None
+        )
+        self.native_alerts: list[dict[str, Any]] = []
+
+    @property
+    def using_native(self) -> bool:
+        return self._native_watchdog is not None
+
+    def observe_signal(
+        self,
+        step: int,
+        signal: str,
+        value: float,
+        *,
+        rank: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Feeds an arbitrary forensic signal into `NativeMultiSignalWatchdog` when available."""
+        if self._native_watchdog is None:
+            return []
+        alerts = [
+            dict(a)
+            for a in self._native_watchdog.observe(int(step), str(signal), float(value), rank)
+        ]
+        if alerts:
+            self.native_alerts.extend(alerts)
+        return alerts
 
     def observe(
         self,
@@ -128,6 +158,9 @@ class OnlineMadWatchdog:
         pre_ckpt_step: Optional[int] = None,
     ) -> Optional[SpikeEvent]:
         """Observes `(loss, grad_norm)` and returns a `SpikeEvent` if an anomaly is triggered."""
+        if self._native_watchdog is not None and step >= 0:
+            self.observe_signal(step, "loss", float(loss))
+            self.observe_signal(step, "grad_norm", float(grad_norm))
         for metric_name, val in (("loss", float(loss)), ("grad_norm", float(grad_norm))):
             if not math.isfinite(val):
                 return SpikeEvent(
@@ -289,6 +322,7 @@ class TorchTitanIntegration:
         checkpointer: Optional[TitanCheckpointerProtocol] = None,
         run_tracker: Optional[Any] = None,
         on_spike: Optional[Callable[[SpikeEvent], None]] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
@@ -303,6 +337,7 @@ class TorchTitanIntegration:
             spike_sigma=config.spike_sigma,
             warmup=config.mad_warmup,
             window=config.mad_window,
+            use_native=use_native,
         )
         self.last_cursor_bytes: Optional[bytes] = None
         self.last_batch_meta: dict[str, Any] = {}
@@ -310,6 +345,21 @@ class TorchTitanIntegration:
         self.lineage_log: list[dict[str, Any]] = []
         self.spikes: list[SpikeEvent] = []
         self.checkpoint_stalls_ms: list[tuple[int, float]] = []
+
+    @property
+    def using_native(self) -> bool:
+        return self.watchdog.using_native
+
+    def observe_signal(
+        self,
+        step: int,
+        signal: str,
+        value: float,
+        *,
+        rank: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Forwards multi-signal telemetry (e.g. MoE router entropy, attention max logit) to watchdog."""
+        return self.watchdog.observe_signal(step, signal, value, rank=rank)
 
     def iter_batches(self) -> Iterator[Any]:
         """Yields batches from the wrapped EpochFork/TorchTitan dataloader while tracking cursors."""

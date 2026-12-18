@@ -37,6 +37,28 @@ _NATIVE_EXPORTS = (
     "load_branch_spec",
     "wal_suspect_docs",
     "restore_checkpoint_readonly",
+    # Waves 1–9 native v2 bindings
+    "CasBlobStore",
+    "CurriculumMixer",
+    "PolicyReplayBuffer",
+    "MultiSignalWatchdog",
+    "encode_delta_v2",
+    "decode_delta_v2",
+    "quantize_fp32_8bit",
+    "dequantize_fp32_8bit",
+    "write_safetensors",
+    "read_safetensors",
+    "read_gguf_metadata",
+    "execute_reshard_bytes",
+    "detect_rank_divergence",
+    "triage_sdc",
+    "plan_surgical_unlearn",
+    "execute_surgical_unlearn",
+    "register_rust_failpoint",
+    "clear_rust_failpoint",
+    "clear_all_rust_failpoints",
+    "list_rust_failpoints",
+    "dump_rust_diagnostics_json",
 )
 _NATIVE_IMPORT_ERROR: Optional[ModuleNotFoundError] = None
 try:
@@ -44,24 +66,46 @@ try:
         Batch as _NativeBatch,
         DatasetStore,
         DlpackBuffer,
+        NativeCasBlobStore as CasBlobStore,
         NativeCheckpointer as _NativeCheckpointer,
+        NativeCurriculumMixer as CurriculumMixer,
         NativeDataLoader as _NativeDataLoader,
         NativeGpuKernels as _NativeGpuKernels,
+        NativeGpuKernelsV2 as _NativeGpuKernelsV2,
         NativeHubClient as _NativeHubClient,
         NativeHubServer as _NativeHubServer,
+        NativeMultiSignalWatchdog as MultiSignalWatchdog,
+        NativePolicyReplayBuffer as PolicyReplayBuffer,
         RunTracker as _NativeRunTracker,
         hw_info,
         list_committed_steps_readonly,
         py_branch_run as branch_run,
+        py_clear_all_failpoints as clear_all_rust_failpoints,
+        py_clear_failpoint as clear_rust_failpoint,
         py_crc32c as crc32c,
+        py_decode_delta_v2 as decode_delta_v2,
         py_delta_decode_bf16 as delta_decode_bf16,
         py_delta_decode_fp32 as delta_decode_fp32,
         py_delta_encode_bf16 as delta_encode_bf16,
         py_delta_encode_fp32 as delta_encode_fp32,
+        py_dequantize_fp32_8bit as dequantize_fp32_8bit,
+        py_detect_rank_divergence as detect_rank_divergence,
+        py_dump_rust_diagnostics_json as dump_rust_diagnostics_json,
+        py_encode_delta_v2 as encode_delta_v2,
+        py_execute_reshard_bytes as execute_reshard_bytes,
+        py_execute_surgical_unlearn as execute_surgical_unlearn,
         py_export_blame_bundle as export_blame_bundle,
+        py_list_failpoints as list_rust_failpoints,
         py_load_blame_bundle as load_blame_bundle,
         py_load_branch_spec as load_branch_spec,
+        py_plan_surgical_unlearn as plan_surgical_unlearn,
+        py_quantize_fp32_8bit as quantize_fp32_8bit,
+        py_read_gguf_metadata as read_gguf_metadata,
+        py_read_safetensors as read_safetensors,
+        py_register_failpoint as register_rust_failpoint,
+        py_triage_sdc as triage_sdc,
         py_wal_suspect_docs as wal_suspect_docs,
+        py_write_safetensors as write_safetensors,
         restore_checkpoint_readonly,
     )
 
@@ -114,6 +158,28 @@ __all__ = [
     "HubServer",
     "HubClient",
     "GpuKernels",
+    "GpuKernelsV2",
+    "CasBlobStore",
+    "CurriculumMixer",
+    "PolicyReplayBuffer",
+    "MultiSignalWatchdog",
+    "encode_delta_v2",
+    "decode_delta_v2",
+    "quantize_fp32_8bit",
+    "dequantize_fp32_8bit",
+    "write_safetensors",
+    "read_safetensors",
+    "read_gguf_metadata",
+    "execute_reshard_bytes",
+    "detect_rank_divergence",
+    "triage_sdc",
+    "plan_surgical_unlearn",
+    "execute_surgical_unlearn",
+    "register_rust_failpoint",
+    "clear_rust_failpoint",
+    "clear_all_rust_failpoints",
+    "list_rust_failpoints",
+    "dump_rust_diagnostics_json",
     "debug",
     "adapters",
     "configure_debug",
@@ -1407,4 +1473,232 @@ class GpuKernels:
         self._native.delta_decode_bf16_gpu(
             h.data_ptr(), l.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel()
         )
+        return out
+
+
+def _resolve_default_v2_fatbin_path() -> str:
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = [
+        pkg_dir / "kernels" / "epochfork_v2_kernels.fatbin",
+        pkg_dir / "kernels" / "cuda" / "epochfork_v2_kernels.fatbin",
+        pkg_dir.parents[0] / "kernels" / "cuda" / "epochfork_v2_kernels.fatbin",
+        pkg_dir.parents[1] / "kernels" / "cuda" / "epochfork_v2_kernels.fatbin",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    searched = ", ".join(str(p) for p in candidates)
+    raise FileNotFoundError(
+        f"Could not locate bundled epochfork_v2_kernels.fatbin (searched: {searched}). "
+        "Pass `fatbin_path=...` explicitly or build it with `colab/build_fatbin.py`."
+    )
+
+
+class GpuKernelsV2:
+    """Waves 1–9 CUDA v2 fatbin kernel dispatcher (vec4 u16/u32 unpack, FP16/FP32/FP8 delta codecs)."""
+
+    def __init__(self, fatbin_path: Optional[str] = None, *, device_ordinal: int = 0) -> None:
+        if not _NATIVE_AVAILABLE:
+            raise ImportError(
+                "epochfork.GpuKernelsV2 requires the compiled native extension `epochfork._native` "
+                "(build it with `maturin develop --release -m crates/epochfork-py/Cargo.toml`)."
+            ) from _NATIVE_IMPORT_ERROR
+        torch_mod = _require_torch()
+        if isinstance(device_ordinal, bool) or not isinstance(device_ordinal, int):
+            raise TypeError(f"device_ordinal must be an int, got {type(device_ordinal).__name__}")
+        if device_ordinal < 0:
+            raise ValueError(f"device_ordinal must be >= 0, got {device_ordinal}")
+        resolved_fatbin = (
+            _resolve_default_v2_fatbin_path() if fatbin_path is None else str(fatbin_path)
+        )
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.init()
+            _ = torch_mod.empty(1, device=f"cuda:{device_ordinal}")
+        self.device = torch_mod.device(f"cuda:{device_ordinal}")
+        self._native = _NativeGpuKernelsV2(resolved_fatbin, device_ordinal)
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._native.close()
+
+    def __enter__(self) -> "GpuKernelsV2":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _validate_cuda_tensor(
+        self,
+        name: str,
+        tensor: Any,
+        *,
+        dtype: Any = None,
+        allowed_dtypes: Optional[tuple[Any, ...]] = None,
+        ndim: Optional[int] = None,
+    ) -> torch.Tensor:
+        torch_mod = _require_torch()
+        if not isinstance(tensor, torch_mod.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor on {self.device}, got {tensor.device}")
+        if tensor.device != self.device:
+            raise ValueError(f"{name} must reside on {self.device}, got {tensor.device}")
+        if dtype is not None and tensor.dtype != dtype:
+            raise ValueError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+        if allowed_dtypes is not None and tensor.dtype not in allowed_dtypes:
+            raise ValueError(f"{name} must have dtype in {allowed_dtypes}, got {tensor.dtype}")
+        if ndim is not None and tensor.ndim != ndim:
+            raise ValueError(f"{name} must be {ndim}D, got {tensor.ndim}D")
+        return tensor
+
+    def unpack_u16_vec4_to_i64(self, src_u16: torch.Tensor) -> torch.Tensor:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("src_u16", src_u16, dtype=torch_mod.uint16)
+        src = src_u16.detach().contiguous()
+        out = torch_mod.empty(src.shape, dtype=torch_mod.int64, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.unpack_u16_vec4_to_i64(src.data_ptr(), out.data_ptr(), src.numel())
+        return out
+
+    def unpack_u32_to_i64(self, src_u32: torch.Tensor) -> torch.Tensor:
+        torch_mod = _require_torch()
+        allowed: list[Any] = [torch_mod.int32]
+        if hasattr(torch_mod, "uint32"):
+            allowed.append(torch_mod.uint32)
+        self._validate_cuda_tensor("src_u32", src_u32, allowed_dtypes=tuple(allowed))
+        src = src_u32.detach().contiguous()
+        out = torch_mod.empty(src.shape, dtype=torch_mod.int64, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.unpack_u32_to_i64(src.data_ptr(), out.data_ptr(), src.numel())
+        return out
+
+    def delta_encode_fp16(
+        self, cur: torch.Tensor, base: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("cur", cur, dtype=torch_mod.float16)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.float16)
+        c = cur.detach().contiguous()
+        b = base.detach().contiguous()
+        if c.numel() != b.numel():
+            raise ValueError(
+                f"cur.numel() ({c.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        hi = torch_mod.empty((c.numel(),), dtype=torch_mod.uint8, device=self.device)
+        lo = torch_mod.empty((c.numel(),), dtype=torch_mod.uint8, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_encode_fp16_gpu(
+            c.data_ptr(), b.data_ptr(), hi.data_ptr(), lo.data_ptr(), c.numel()
+        )
+        return hi, lo
+
+    def delta_decode_fp16(
+        self, hi: torch.Tensor, lo: torch.Tensor, base: torch.Tensor
+    ) -> torch.Tensor:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("hi", hi, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("lo", lo, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.float16)
+        h = hi.detach().contiguous()
+        l = lo.detach().contiguous()
+        b = base.detach().contiguous()
+        if h.numel() != b.numel():
+            raise ValueError(
+                f"hi.numel() ({h.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        if l.numel() != b.numel():
+            raise ValueError(
+                f"lo.numel() ({l.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        out = torch_mod.empty_like(b)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_decode_fp16_gpu(
+            h.data_ptr(), l.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel()
+        )
+        return out
+
+    def delta_encode_fp32(
+        self, cur: torch.Tensor, base: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("cur", cur, dtype=torch_mod.float32)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.float32)
+        c = cur.detach().contiguous()
+        b = base.detach().contiguous()
+        if c.numel() != b.numel():
+            raise ValueError(
+                f"cur.numel() ({c.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        n = c.numel()
+        p3 = torch_mod.empty((n,), dtype=torch_mod.uint8, device=self.device)
+        p2 = torch_mod.empty((n,), dtype=torch_mod.uint8, device=self.device)
+        p1 = torch_mod.empty((n,), dtype=torch_mod.uint8, device=self.device)
+        p0 = torch_mod.empty((n,), dtype=torch_mod.uint8, device=self.device)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_encode_fp32_gpu(
+            c.data_ptr(),
+            b.data_ptr(),
+            p3.data_ptr(),
+            p2.data_ptr(),
+            p1.data_ptr(),
+            p0.data_ptr(),
+            n,
+        )
+        return p3, p2, p1, p0
+
+    def delta_decode_fp32(
+        self,
+        p3: torch.Tensor,
+        p2: torch.Tensor,
+        p1: torch.Tensor,
+        p0: torch.Tensor,
+        base: torch.Tensor,
+    ) -> torch.Tensor:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("p3", p3, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("p2", p2, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("p1", p1, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("p0", p0, dtype=torch_mod.uint8)
+        self._validate_cuda_tensor("base", base, dtype=torch_mod.float32)
+        t3 = p3.detach().contiguous()
+        t2 = p2.detach().contiguous()
+        t1 = p1.detach().contiguous()
+        t0 = p0.detach().contiguous()
+        b = base.detach().contiguous()
+        n = b.numel()
+        for pname, pt in (("p3", t3), ("p2", t2), ("p1", t1), ("p0", t0)):
+            if pt.numel() != n:
+                raise ValueError(f"{pname}.numel() ({pt.numel()}) must equal base.numel() ({n})")
+        out = torch_mod.empty_like(b)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_decode_fp32_gpu(
+            t3.data_ptr(),
+            t2.data_ptr(),
+            t1.data_ptr(),
+            t0.data_ptr(),
+            b.data_ptr(),
+            out.data_ptr(),
+            n,
+        )
+        return out
+
+    def delta_decode_fp8(self, delta: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+        torch_mod = _require_torch()
+        self._validate_cuda_tensor("delta", delta)
+        self._validate_cuda_tensor("base", base)
+        if delta.element_size() != 1:
+            raise ValueError(f"delta must be a 1-byte dtype, got {delta.dtype}")
+        if base.element_size() != 1:
+            raise ValueError(f"base must be a 1-byte dtype, got {base.dtype}")
+        d = delta.detach().contiguous()
+        b = base.detach().contiguous()
+        if d.numel() != b.numel():
+            raise ValueError(
+                f"delta.numel() ({d.numel()}) must equal base.numel() ({b.numel()})"
+            )
+        out = torch_mod.empty_like(b)
+        torch_mod.cuda.current_stream(self.device).synchronize()
+        self._native.delta_decode_fp8_gpu(d.data_ptr(), b.data_ptr(), out.data_ptr(), b.numel())
         return out

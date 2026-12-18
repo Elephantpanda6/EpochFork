@@ -13,6 +13,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -27,6 +28,40 @@ __all__ = [
 ]
 
 _SPARSE_MAGIC = b"EFWS"
+_NATIVE_V2_MAGIC = b"EFN2"
+_NATIVE_ENC_TO_CODE: dict[str, int] = {
+    "identical_to_base": 0,
+    "raw_zstd": 1,
+    "ordered_float_delta_zstd": 2,
+    "ordered_float_zero_base_zstd": 3,
+    "byte_plane_delta_zstd": 4,
+    "quantized_8bit_zstd": 5,
+}
+_CODE_TO_NATIVE_ENC: dict[int, str] = {v: k for k, v in _NATIVE_ENC_TO_CODE.items()}
+
+
+def _compress_native_frame(native: Any, payload: bytes, *, zstd_level: int = 3) -> bytes:
+    enc_name, comp = native.py_encode_delta_v2("u8", payload, None, int(zstd_level))
+    code = _NATIVE_ENC_TO_CODE[str(enc_name)]
+    return _NATIVE_V2_MAGIC + struct.pack("<IB", len(payload), code) + bytes(comp)
+
+
+def _decompress_native_frame(frame: bytes) -> bytes:
+    check_invariant(
+        "vllm_sync",
+        len(frame) >= 9 and frame[:4] == _NATIVE_V2_MAGIC,
+        "corrupt native v2 weight sync frame",
+    )
+    raw_len, code = struct.unpack_from("<IB", frame, 4)
+    enc_name = _CODE_TO_NATIVE_ENC.get(code)
+    check_invariant("vllm_sync", enc_name is not None, f"unknown native encoding code: {code}")
+    native = _get_native(use_native=True)
+    if native is None:
+        raise RuntimeError(
+            "native extension `epochfork._native` required to decode EFN2 weight sync frame"
+        )
+    assert enc_name is not None
+    return bytes(native.py_decode_delta_v2("u8", enc_name, frame[9:], None, int(raw_len)))
 
 
 @dataclass
@@ -216,12 +251,17 @@ class DryRunWeightSyncTransport:
 class MockWeightSyncTransport:
     """In-memory vLLM/SGLang worker simulator that reassembles chunks and applies sparse deltas."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_native: Optional[bool] = None) -> None:
         self._lock = threading.RLock()
         self.worker_weights: dict[str, dict[str, list[float]]] = {}
         self.worker_policy_step: dict[str, int] = {}
         self._pending_chunks: dict[tuple[str, str, str], dict[int, WeightDeltaPacket]] = {}
         self.packets_received: int = 0
+        self._use_native = use_native
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def send_packet(
         self, endpoint: str, packet: WeightDeltaPacket, timeout_s: float
@@ -242,6 +282,9 @@ class MockWeightSyncTransport:
                 ordered = [bucket[i] for i in range(packet.total_chunks)]
                 full_payload = b"".join(p.payload for p in ordered)
                 del self._pending_chunks[key]
+
+                if full_payload.startswith(_NATIVE_V2_MAGIC):
+                    full_payload = _decompress_native_frame(full_payload)
 
                 w_table = self.worker_weights.setdefault(endpoint, {})
                 if packet.encoding == "full_replace":
@@ -286,18 +329,73 @@ class VllmSglangWeightSync:
         config: Optional[WeightSyncConfig] = None,
         *,
         transport: Optional[WeightSyncTransport] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         self.config = config if config is not None else WeightSyncConfig()
         self.config.validate()
+        self._use_native = use_native
         if transport is not None:
             self.transport: WeightSyncTransport = transport
         elif self.config.dry_run:
             self.transport = DryRunWeightSyncTransport()
         else:
-            self.transport = MockWeightSyncTransport()
+            self.transport = MockWeightSyncTransport(use_native=use_native)
         self.last_published_step: Optional[int] = None
         self._last_snapshot: dict[str, tuple[list[float], tuple[int, ...], str]] = {}
         self.history: list[WeightSyncReport] = []
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
+
+    def encode_tensor_delta(
+        self,
+        dtype: str,
+        cur_bytes: bytes,
+        base_bytes: Optional[bytes] = None,
+        *,
+        zstd_level: int = 3,
+    ) -> tuple[str, bytes]:
+        """Compresses a typed weight tensor (or delta vs `base_bytes`) via native v2 codec when available."""
+        native = _get_native(self._use_native)
+        if native is not None:
+            enc, comp = native.py_encode_delta_v2(dtype, cur_bytes, base_bytes, int(zstd_level))
+            return str(enc), bytes(comp)
+        import zlib
+
+        if base_bytes is not None and len(base_bytes) == len(cur_bytes):
+            diff = bytes(a ^ b for a, b in zip(cur_bytes, base_bytes))
+            return "py_xor_zlib", zlib.compress(diff, level=max(0, min(9, int(zstd_level))))
+        return "py_raw_zlib", zlib.compress(cur_bytes, level=max(0, min(9, int(zstd_level))))
+
+    def decode_tensor_delta(
+        self,
+        dtype: str,
+        encoding: str,
+        compressed: bytes,
+        expected_raw_len: int,
+        base_bytes: Optional[bytes] = None,
+    ) -> bytes:
+        """Decompresses a typed weight tensor produced by `encode_tensor_delta`."""
+        if encoding == "py_raw_zlib":
+            import zlib
+
+            return zlib.decompress(compressed)
+        if encoding == "py_xor_zlib":
+            import zlib
+
+            diff = zlib.decompress(compressed)
+            if base_bytes is None:
+                raise ValueError("base_bytes required to decode py_xor_zlib delta")
+            return bytes(a ^ b for a, b in zip(diff, base_bytes))
+        native = _get_native(use_native=True)
+        if native is None:
+            raise RuntimeError(
+                f"native extension `epochfork._native` required to decode '{encoding}'"
+            )
+        return bytes(
+            native.py_decode_delta_v2(dtype, encoding, compressed, base_bytes, int(expected_raw_len))
+        )
 
     def compute_deltas(
         self,
@@ -362,6 +460,10 @@ class VllmSglangWeightSync:
                 encoding = "full_replace"
                 payload = _encode_full_floats(flat)
                 stats["full_params"] += 1
+
+            native = _get_native(self._use_native)
+            if native is not None and payload:
+                payload = _compress_native_frame(native, payload)
 
             # Split payload into `chunk_bytes` packets
             chunk_sz = self.config.chunk_bytes

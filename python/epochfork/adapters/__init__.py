@@ -8,7 +8,41 @@ PyTorch or external ML frameworks (`transformers`, `trl`, `verl`, `deepspeed`,
 from __future__ import annotations
 
 import importlib
-from typing import Any
+import os
+import sys
+from typing import Any, Optional
+
+_NATIVE_PROBE_DONE = False
+_NATIVE_MODULE: Any = None
+
+
+def _get_native(use_native: Optional[bool] = None) -> Any:
+    """Returns `epochfork._native` when compiled and enabled, otherwise `None`.
+
+    Never raises if the Rust extension is absent. Honors `use_native=False` or
+    `EPOCHFORK_ADAPTER_BACKEND=python` for pure-Python A/B parity testing.
+    """
+    if use_native is False:
+        return None
+    if use_native is None:
+        if os.environ.get("EPOCHFORK_ADAPTER_BACKEND", "").strip().lower() == "python":
+            return None
+
+    global _NATIVE_PROBE_DONE, _NATIVE_MODULE
+    loaded = sys.modules.get("epochfork._native")
+    if loaded is not None:
+        _NATIVE_MODULE = loaded
+        _NATIVE_PROBE_DONE = True
+        return loaded
+    if not _NATIVE_PROBE_DONE:
+        try:
+            _NATIVE_MODULE = importlib.import_module("epochfork._native")
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("epochfork._native", "_native"):
+                raise
+            _NATIVE_MODULE = None
+        _NATIVE_PROBE_DONE = True
+    return _NATIVE_MODULE
 
 ADAPTER_EXPORTS: dict[str, tuple[str, str]] = {
     # FSDP2 / DTensor

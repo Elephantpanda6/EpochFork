@@ -33,7 +33,10 @@ epochfork-codec = { path = "crates/epochfork-codec" }
 epochfork-store = { path = "crates/epochfork-store" }
 epochfork-ingest = { path = "crates/epochfork-ingest" }
 epochfork-pack = { path = "crates/epochfork-pack" }
+epochfork-curriculum = { path = "crates/epochfork-curriculum" }
+epochfork-rl = { path = "crates/epochfork-rl" }
 epochfork-ckpt = { path = "crates/epochfork-ckpt" }
+epochfork-dist-ckpt = { path = "crates/epochfork-dist-ckpt" }
 epochfork-lineage = { path = "crates/epochfork-lineage" }
 epochfork-forensics = { path = "crates/epochfork-forensics" }
 epochfork-net = { path = "crates/epochfork-net" }

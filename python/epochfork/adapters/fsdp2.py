@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -285,6 +286,13 @@ _DTYPE_STRUCT: dict[str, tuple[str, int]] = {
     "uint8": ("B", 1),
     "u8": ("B", 1),
     "torch.uint8": ("B", 1),
+    "int8": ("b", 1),
+    "i8": ("b", 1),
+    "torch.int8": ("b", 1),
+    "fp8_e4m3": ("B", 1),
+    "torch.float8_e4m3fn": ("B", 1),
+    "fp8_e5m2": ("B", 1),
+    "torch.float8_e5m2": ("B", 1),
     "float16": ("e", 2),
     "fp16": ("e", 2),
     "torch.float16": ("e", 2),
@@ -292,6 +300,23 @@ _DTYPE_STRUCT: dict[str, tuple[str, int]] = {
     "bf16": ("H", 2),
     "torch.bfloat16": ("H", 2),
 }
+
+_NATIVE_RESHARD_DTYPES = frozenset(
+    {
+        "bf16",
+        "bfloat16",
+        "fp16",
+        "float16",
+        "fp32",
+        "float32",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "i8",
+        "int8",
+        "u8",
+        "uint8",
+    }
+)
 
 
 def _normalize_dtype(dtype_obj: Any) -> str:
@@ -318,6 +343,13 @@ def _normalize_dtype(dtype_obj: Any) -> str:
         "torch.uint8": "uint8",
         "u8": "uint8",
         "uint8": "uint8",
+        "torch.int8": "int8",
+        "i8": "int8",
+        "int8": "int8",
+        "torch.float8_e4m3fn": "fp8_e4m3",
+        "fp8_e4m3": "fp8_e4m3",
+        "torch.float8_e5m2": "fp8_e5m2",
+        "fp8_e5m2": "fp8_e5m2",
     }
     return mapping.get(s, s)
 
@@ -551,6 +583,7 @@ class FSDP2CheckpointerAdapter:
         barrier: Optional[BarrierCoordinator] = None,
         on_before_commit: Optional[Callable[[int, dict[str, TensorShardSpec]], None]] = None,
         on_after_commit: Optional[Callable[[int, dict[str, Any]], None]] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
@@ -558,6 +591,62 @@ class FSDP2CheckpointerAdapter:
         self.barrier: BarrierCoordinator = barrier if barrier is not None else InMemoryBarrier()
         self.on_before_commit = on_before_commit
         self.on_after_commit = on_after_commit
+        self._use_native = use_native
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
+
+    def compress_shard_delta(
+        self,
+        dtype: str,
+        cur_bytes: bytes,
+        base_bytes: Optional[bytes] = None,
+        *,
+        zstd_level: int = 3,
+    ) -> tuple[str, bytes]:
+        """Compresses a shard payload (or delta vs `base_bytes`) using native v2 codec when available."""
+        native = _get_native(self._use_native)
+        norm_dt = _normalize_dtype(dtype)
+        if native is not None and norm_dt in _NATIVE_RESHARD_DTYPES:
+            enc, blob = native.py_encode_delta_v2(norm_dt, cur_bytes, base_bytes, int(zstd_level))
+            return str(enc), bytes(blob)
+        import zlib
+
+        if base_bytes is not None and len(base_bytes) == len(cur_bytes):
+            diff = bytes(a ^ b for a, b in zip(cur_bytes, base_bytes))
+            return "py_xor_zlib", zlib.compress(diff, level=max(0, min(9, int(zstd_level))))
+        return "py_raw_zlib", zlib.compress(cur_bytes, level=max(0, min(9, int(zstd_level))))
+
+    def decompress_shard_delta(
+        self,
+        dtype: str,
+        encoding: str,
+        compressed: bytes,
+        expected_raw_len: int,
+        base_bytes: Optional[bytes] = None,
+    ) -> bytes:
+        """Decompresses a shard payload produced by `compress_shard_delta`."""
+        if encoding == "py_raw_zlib":
+            import zlib
+
+            return zlib.decompress(compressed)
+        if encoding == "py_xor_zlib":
+            import zlib
+
+            diff = zlib.decompress(compressed)
+            if base_bytes is None:
+                raise ValueError("base_bytes required to decode py_xor_zlib delta")
+            return bytes(a ^ b for a, b in zip(diff, base_bytes))
+        native = _get_native(use_native=True)
+        if native is None:
+            raise RuntimeError(
+                f"native extension `epochfork._native` required to decode '{encoding}'"
+            )
+        norm_dt = _normalize_dtype(dtype)
+        return bytes(
+            native.py_decode_delta_v2(norm_dt, encoding, compressed, base_bytes, int(expected_raw_len))
+        )
 
     def extract_sharded_state_dict(
         self,
@@ -790,6 +879,8 @@ class FSDP2CheckpointerAdapter:
         plan = self.plan_reshard(src_specs_by_rank, target_specs)
         rebuilt_bytes: dict[str, bytes] = {}
         total_ops = 0
+        native = _get_native(self._use_native)
+        used_native_reshard = False
 
         for name, dst_spec in target_specs.items():
             ops = plan.get(name, [])
@@ -799,23 +890,54 @@ class FSDP2CheckpointerAdapter:
                     len(ops) > 0,
                     f"reshard plan found no source coverage for target tensor '{name}'",
                 )
-            _, itemsize = _DTYPE_STRUCT.get(dst_spec.dtype, ("f", 4))
-            dst_buf = bytearray(dst_spec.nbytes)
-            for op in ops:
-                check_failpoint("fsdp2.reshard.copy")
-                src_spec = src_specs_by_rank[op.src_rank][name]
-                src_raw = src_bytes_by_rank[op.src_rank][name]
-                _copy_nd_slice_bytes(
-                    src_raw,
-                    src_spec.local_shape,
-                    op.src_slices,
-                    dst_buf,
-                    dst_spec.local_shape,
-                    op.dst_slices,
-                    itemsize,
+            if (
+                native is not None
+                and ops
+                and dst_spec.nbytes > 0
+                and dst_spec.dtype in _NATIVE_RESHARD_DTYPES
+            ):
+                seen_src_ranks: set[int] = set()
+                native_src_shards: list[tuple[list[int], list[int], bytes]] = []
+                for op in ops:
+                    check_failpoint("fsdp2.reshard.copy")
+                    if op.src_rank not in seen_src_ranks:
+                        seen_src_ranks.add(op.src_rank)
+                        src_spec = src_specs_by_rank[op.src_rank][name]
+                        native_src_shards.append(
+                            (
+                                list(src_spec.local_offsets),
+                                list(src_spec.local_shape),
+                                src_bytes_by_rank[op.src_rank][name],
+                            )
+                        )
+                    total_ops += 1
+                res_list = native.py_execute_reshard_bytes(
+                    name,
+                    list(dst_spec.global_shape),
+                    dst_spec.dtype,
+                    native_src_shards,
+                    [(list(dst_spec.local_offsets), list(dst_spec.local_shape))],
                 )
-                total_ops += 1
-            rebuilt_bytes[name] = bytes(dst_buf)
+                rebuilt_bytes[name] = bytes(res_list[0])
+                used_native_reshard = True
+            else:
+                _, itemsize = _DTYPE_STRUCT.get(dst_spec.dtype, ("f", 4))
+                dst_buf = bytearray(dst_spec.nbytes)
+                for op in ops:
+                    check_failpoint("fsdp2.reshard.copy")
+                    src_spec = src_specs_by_rank[op.src_rank][name]
+                    src_raw = src_bytes_by_rank[op.src_rank][name]
+                    _copy_nd_slice_bytes(
+                        src_raw,
+                        src_spec.local_shape,
+                        op.src_slices,
+                        dst_buf,
+                        dst_spec.local_shape,
+                        op.dst_slices,
+                        itemsize,
+                    )
+                    total_ops += 1
+                rebuilt_bytes[name] = bytes(dst_buf)
 
         # Apply reconstructed local shards into model and optional optimizer
         model_sd = model.state_dict() if hasattr(model, "state_dict") else dict(model)
@@ -882,4 +1004,5 @@ class FSDP2CheckpointerAdapter:
             "target_world_size": self.config.world_size,
             "resharded": resharded,
             "copy_ops": total_ops,
+            "used_native_reshard": used_native_reshard,
         }

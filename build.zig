@@ -79,13 +79,36 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_core);
 
+    const fast_v2_mod = b.createModule(.{
+        .root_source_file = b.path("kernels/cpu-x64/src/fast_v2.zig"),
+        .target = base_target,
+        .optimize = optimize,
+        .pic = linux_pic,
+        .stack_check = linux_stack_check,
+    });
+    const lib_fast_v2 = b.addLibrary(.{
+        .linkage = .static,
+        .name = "epochfork_k_fast_v2",
+        .root_module = fast_v2_mod,
+        .use_llvm = true,
+    });
+    b.installArtifact(lib_fast_v2);
+
     const unit_tests = b.addTest(.{
         .name = "epochfork-cpu-x64-tests",
         .root_module = core_mod,
         .use_llvm = true,
     });
-
     const run_tests = b.addRunArtifact(unit_tests);
+
+    const fast_v2_tests = b.addTest(.{
+        .name = "epochfork-cpu-x64-fast-v2-tests",
+        .root_module = fast_v2_mod,
+        .use_llvm = true,
+    });
+    const run_fast_v2_tests = b.addRunArtifact(fast_v2_tests);
+
     const test_step = b.step("test", "Run EpochFork x86_64 SIMD kernel unit tests");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_fast_v2_tests.step);
 }

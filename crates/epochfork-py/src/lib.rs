@@ -1,6 +1,7 @@
 #![allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 
 mod dlpack;
+mod v2;
 
 use dlpack::PyDlpackBuffer;
 use epochfork_ckpt::{
@@ -44,7 +45,7 @@ fn shared_tokio_runtime() -> PyResult<&'static tokio::runtime::Runtime> {
     }
 }
 
-fn validate_component(label: &'static str, value: &str) -> PyResult<()> {
+pub(crate) fn validate_component(label: &'static str, value: &str) -> PyResult<()> {
     validate_path_component(label, value)
         .map(|_| ())
         .map_err(|e| PyValueError::new_err(e.to_string()))
@@ -59,7 +60,7 @@ fn ckpt_err_to_py(e: CkptError) -> PyErr {
     }
 }
 
-fn cuda_err_to_py(e: CudaError) -> PyErr {
+pub(crate) fn cuda_err_to_py(e: CudaError) -> PyErr {
     match e {
         CudaError::InvalidArg(_) | CudaError::InvalidDevice(_, _) | CudaError::ZeroSize => {
             PyValueError::new_err(e.to_string())
@@ -82,7 +83,7 @@ fn validate_gpu_ptr(name: &'static str, ptr: u64, align: u64) -> PyResult<()> {
     Ok(())
 }
 
-fn validate_gpu_ptr_range(
+pub(crate) fn validate_gpu_ptr_range(
     ctx: &CudaContextHandle,
     name: &'static str,
     ptr: u64,
@@ -106,12 +107,12 @@ fn validate_gpu_ptr_range(
 
 /// Panic-safe RAII guard that releases the Python GIL in `Drop` hooks only if Python is
 /// initialized and the current OS thread holds the GIL.
-struct GilReleaseGuard {
+pub(crate) struct GilReleaseGuard {
     tstate: *mut ffi::PyThreadState,
 }
 
 impl GilReleaseGuard {
-    fn acquire_if_held() -> Self {
+    pub(crate) fn acquire_if_held() -> Self {
         // SAFETY: Only invokes `PyEval_SaveThread` when the interpreter is initialized and
         // this thread holds the GIL.
         let tstate = unsafe {
@@ -943,7 +944,7 @@ impl PyRunTracker {
     }
 }
 
-fn branch_spec_to_pydict<'py>(
+pub(crate) fn branch_spec_to_pydict<'py>(
     py: Python<'py>,
     spec: BranchSpec,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1729,5 +1730,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_wal_suspect_docs, m)?)?;
     m.add_function(wrap_pyfunction!(restore_checkpoint_readonly, m)?)?;
     m.add_function(wrap_pyfunction!(list_committed_steps_readonly, m)?)?;
+    v2::register_v2_module(m)?;
     Ok(())
 }

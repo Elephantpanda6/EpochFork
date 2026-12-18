@@ -5,7 +5,9 @@ use epochfork_core::debug::{
     check_failpoint, check_invariant, debug_config, record_event, BackendOverride,
 };
 use epochfork_core::{
-    delta_decode_bf16, delta_decode_fp32, delta_encode_bf16, delta_encode_fp32,
+    v2_delta_decode_bf16, v2_delta_decode_fp16, v2_delta_decode_fp32, v2_delta_decode_fp8,
+    v2_delta_decode_int8, v2_delta_encode_bf16, v2_delta_encode_fp16, v2_delta_encode_fp32,
+    v2_delta_encode_fp8, v2_delta_encode_int8,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -391,17 +393,30 @@ pub fn encode_delta_bytes(
 
     let (encoding, compressed) = match dtype {
         Dtype::Bf16 | Dtype::Fp16 => {
-            let cur_u16 = le_bytes_to_u16(cur);
-            let base_u16 = match base {
-                Some(b) => le_bytes_to_u16(b),
-                None => vec![0u16; cur_u16.len()],
-            };
             let mut planes = vec![0u8; cur.len()];
             if force_scalar {
+                let cur_u16 = le_bytes_to_u16(cur);
+                let base_u16 = match base {
+                    Some(b) => le_bytes_to_u16(b),
+                    None => vec![0u16; cur_u16.len()],
+                };
                 scalar_delta_encode_f16(&cur_u16, &base_u16, &mut planes);
             } else {
-                delta_encode_bf16(&cur_u16, &base_u16, &mut planes)
-                    .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; cur.len()];
+                        &zero_buf
+                    }
+                };
+                if dtype == Dtype::Bf16 {
+                    v2_delta_encode_bf16(cur, base_bytes, &mut planes)
+                        .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
+                } else {
+                    v2_delta_encode_fp16(cur, base_bytes, &mut planes)
+                        .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
+                }
             }
             check_invariant(
                 "codec",
@@ -417,16 +432,24 @@ pub fn encode_delta_bytes(
             (enc, zstd_compress(&planes, zstd_level)?)
         }
         Dtype::Fp32 => {
-            let cur_u32 = le_bytes_to_u32(cur);
-            let base_u32 = match base {
-                Some(b) => le_bytes_to_u32(b),
-                None => vec![0u32; cur_u32.len()],
-            };
             let mut planes = vec![0u8; cur.len()];
             if force_scalar {
+                let cur_u32 = le_bytes_to_u32(cur);
+                let base_u32 = match base {
+                    Some(b) => le_bytes_to_u32(b),
+                    None => vec![0u32; cur_u32.len()],
+                };
                 scalar_delta_encode_fp32(&cur_u32, &base_u32, &mut planes);
             } else {
-                delta_encode_fp32(&cur_u32, &base_u32, &mut planes)
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; cur.len()];
+                        &zero_buf
+                    }
+                };
+                v2_delta_encode_fp32(cur, base_bytes, &mut planes)
                     .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
             }
             check_invariant(
@@ -443,39 +466,61 @@ pub fn encode_delta_bytes(
             (enc, zstd_compress(&planes, zstd_level)?)
         }
         Dtype::Fp8E4M3 | Dtype::Fp8E5M2 => {
-            let mut zz_buf = Vec::with_capacity(cur.len());
-            match base {
-                Some(b) => {
-                    for (&c, &bv) in cur.iter().zip(b.iter()) {
-                        let diff_u = f8_to_ordered(c).wrapping_sub(f8_to_ordered(bv));
-                        zz_buf.push(zigzag_u8(diff_u));
+            let zz_buf = if force_scalar {
+                let mut buf = Vec::with_capacity(cur.len());
+                match base {
+                    Some(b) => {
+                        for (&c, &bv) in cur.iter().zip(b.iter()) {
+                            let diff_u = f8_to_ordered(c).wrapping_sub(f8_to_ordered(bv));
+                            buf.push(zigzag_u8(diff_u));
+                        }
                     }
-                    (
-                        DeltaEncoding::BytePlaneDeltaZstd,
-                        zstd_compress(&zz_buf, zstd_level)?,
-                    )
-                }
-                None => {
-                    let zero_ord = f8_to_ordered(0);
-                    for &c in cur {
-                        let diff_u = f8_to_ordered(c).wrapping_sub(zero_ord);
-                        zz_buf.push(zigzag_u8(diff_u));
+                    None => {
+                        let zero_ord = f8_to_ordered(0);
+                        for &c in cur {
+                            let diff_u = f8_to_ordered(c).wrapping_sub(zero_ord);
+                            buf.push(zigzag_u8(diff_u));
+                        }
                     }
-                    (
-                        DeltaEncoding::OrderedFloatZeroBaseZstd,
-                        zstd_compress(&zz_buf, zstd_level)?,
-                    )
                 }
-            }
+                buf
+            } else {
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; cur.len()];
+                        &zero_buf
+                    }
+                };
+                let mut buf = vec![0u8; cur.len()];
+                v2_delta_encode_fp8(cur, base_bytes, &mut buf)
+                    .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
+                buf
+            };
+            let enc = if base.is_some() {
+                DeltaEncoding::BytePlaneDeltaZstd
+            } else {
+                DeltaEncoding::OrderedFloatZeroBaseZstd
+            };
+            (enc, zstd_compress(&zz_buf, zstd_level)?)
         }
         Dtype::Int8 | Dtype::U8 => match base {
             Some(b) => {
                 // For two's complement i8, `(c ^ 0x80).wrapping_sub(b ^ 0x80) == c.wrapping_sub(b)`.
-                let mut zz_buf = Vec::with_capacity(cur.len());
-                for (&c, &bv) in cur.iter().zip(b.iter()) {
-                    let diff_u = c.wrapping_sub(bv);
-                    zz_buf.push(zigzag_u8(diff_u));
-                }
+                let zz_buf = if force_scalar {
+                    let mut buf = Vec::with_capacity(cur.len());
+                    for (&c, &bv) in cur.iter().zip(b.iter()) {
+                        let diff_u = c.wrapping_sub(bv);
+                        buf.push(zigzag_u8(diff_u));
+                    }
+                    buf
+                } else {
+                    let mut buf = vec![0u8; cur.len()];
+                    v2_delta_encode_int8(cur, b, &mut buf)
+                        .map_err(|e| CodecError::InvalidArg(e.to_string()))?;
+                    buf
+                };
                 (
                     DeltaEncoding::BytePlaneDeltaZstd,
                     zstd_compress(&zz_buf, zstd_level)?,
@@ -560,20 +605,34 @@ pub fn decode_delta_bytes(
             let planes = zstd_decompress_exact(compressed, expected_raw_len)?;
             match dtype {
                 Dtype::Fp8E4M3 | Dtype::Fp8E5M2 => {
-                    let mut out = Vec::with_capacity(expected_raw_len);
-                    for (&zz, &bv) in planes.iter().zip(b.iter()) {
-                        let diff_u = unzigzag_u8(zz);
-                        out.push(ordered_to_f8(f8_to_ordered(bv).wrapping_add(diff_u)));
+                    if force_scalar {
+                        let mut out = Vec::with_capacity(expected_raw_len);
+                        for (&zz, &bv) in planes.iter().zip(b.iter()) {
+                            let diff_u = unzigzag_u8(zz);
+                            out.push(ordered_to_f8(f8_to_ordered(bv).wrapping_add(diff_u)));
+                        }
+                        out
+                    } else {
+                        let mut out = vec![0u8; expected_raw_len];
+                        v2_delta_decode_fp8(&planes, b, &mut out)
+                            .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                        out
                     }
-                    out
                 }
                 Dtype::Int8 | Dtype::U8 => {
-                    let mut out = Vec::with_capacity(expected_raw_len);
-                    for (&zz, &bv) in planes.iter().zip(b.iter()) {
-                        let diff_u = unzigzag_u8(zz);
-                        out.push(bv.wrapping_add(diff_u));
+                    if force_scalar {
+                        let mut out = Vec::with_capacity(expected_raw_len);
+                        for (&zz, &bv) in planes.iter().zip(b.iter()) {
+                            let diff_u = unzigzag_u8(zz);
+                            out.push(bv.wrapping_add(diff_u));
+                        }
+                        out
+                    } else {
+                        let mut out = vec![0u8; expected_raw_len];
+                        v2_delta_decode_int8(&planes, b, &mut out)
+                            .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                        out
                     }
-                    out
                 }
                 Dtype::Bf16 | Dtype::Fp16 | Dtype::Fp32 => {
                     let n = expected_raw_len / eb;
@@ -627,53 +686,93 @@ fn decode_ordered_float_planes(
 ) -> Result<Vec<u8>, CodecError> {
     match dtype {
         Dtype::Bf16 | Dtype::Fp16 => {
-            let n = planes.len() / 2;
-            let base_u16 = match base {
-                Some(b) => le_bytes_to_u16(b),
-                None => vec![0u16; n],
-            };
-            let mut out_u16 = vec![0u16; n];
             if force_scalar {
+                let n = planes.len() / 2;
+                let base_u16 = match base {
+                    Some(b) => le_bytes_to_u16(b),
+                    None => vec![0u16; n],
+                };
+                let mut out_u16 = vec![0u16; n];
                 scalar_delta_decode_f16(planes, &base_u16, &mut out_u16);
+                Ok(u16_to_le_bytes(&out_u16))
             } else {
-                delta_decode_bf16(planes, &base_u16, &mut out_u16)
-                    .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; planes.len()];
+                        &zero_buf
+                    }
+                };
+                let mut out = vec![0u8; planes.len()];
+                if dtype == Dtype::Bf16 {
+                    v2_delta_decode_bf16(planes, base_bytes, &mut out)
+                        .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                } else {
+                    v2_delta_decode_fp16(planes, base_bytes, &mut out)
+                        .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                }
+                Ok(out)
             }
-            Ok(u16_to_le_bytes(&out_u16))
         }
         Dtype::Fp32 => {
-            let n = planes.len() / 4;
-            let base_u32 = match base {
-                Some(b) => le_bytes_to_u32(b),
-                None => vec![0u32; n],
-            };
-            let mut out_u32 = vec![0u32; n];
             if force_scalar {
+                let n = planes.len() / 4;
+                let base_u32 = match base {
+                    Some(b) => le_bytes_to_u32(b),
+                    None => vec![0u32; n],
+                };
+                let mut out_u32 = vec![0u32; n];
                 scalar_delta_decode_fp32(planes, &base_u32, &mut out_u32);
+                Ok(u32_to_le_bytes(&out_u32))
             } else {
-                delta_decode_fp32(planes, &base_u32, &mut out_u32)
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; planes.len()];
+                        &zero_buf
+                    }
+                };
+                let mut out = vec![0u8; planes.len()];
+                v2_delta_decode_fp32(planes, base_bytes, &mut out)
                     .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                Ok(out)
             }
-            Ok(u32_to_le_bytes(&out_u32))
         }
         Dtype::Fp8E4M3 | Dtype::Fp8E5M2 => {
-            let mut out = Vec::with_capacity(planes.len());
-            match base {
-                Some(b) => {
-                    for (&zz, &bv) in planes.iter().zip(b.iter()) {
-                        let diff_u = unzigzag_u8(zz);
-                        out.push(ordered_to_f8(f8_to_ordered(bv).wrapping_add(diff_u)));
+            if force_scalar {
+                let mut out = Vec::with_capacity(planes.len());
+                match base {
+                    Some(b) => {
+                        for (&zz, &bv) in planes.iter().zip(b.iter()) {
+                            let diff_u = unzigzag_u8(zz);
+                            out.push(ordered_to_f8(f8_to_ordered(bv).wrapping_add(diff_u)));
+                        }
+                    }
+                    None => {
+                        let zero_ord = f8_to_ordered(0);
+                        for &zz in planes {
+                            let diff_u = unzigzag_u8(zz);
+                            out.push(ordered_to_f8(zero_ord.wrapping_add(diff_u)));
+                        }
                     }
                 }
-                None => {
-                    let zero_ord = f8_to_ordered(0);
-                    for &zz in planes {
-                        let diff_u = unzigzag_u8(zz);
-                        out.push(ordered_to_f8(zero_ord.wrapping_add(diff_u)));
+                Ok(out)
+            } else {
+                let zero_buf;
+                let base_bytes = match base {
+                    Some(b) => b,
+                    None => {
+                        zero_buf = vec![0u8; planes.len()];
+                        &zero_buf
                     }
-                }
+                };
+                let mut out = vec![0u8; planes.len()];
+                v2_delta_decode_fp8(planes, base_bytes, &mut out)
+                    .map_err(|e| CodecError::Corrupt(e.to_string()))?;
+                Ok(out)
             }
-            Ok(out)
         }
         Dtype::Int8 | Dtype::U8 => Err(CodecError::InvalidArg(format!(
             "ordered-float encoding is invalid for integer dtype {}",

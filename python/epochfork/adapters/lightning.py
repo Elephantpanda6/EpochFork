@@ -6,11 +6,13 @@ import copy
 import hashlib
 import json
 import math
+import struct
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Protocol, Union
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 
+from epochfork.adapters import _get_native
 from epochfork.adapters.torchtitan import OnlineMadWatchdog, SpikeEvent
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
@@ -65,13 +67,49 @@ class LightningStoreBackend(Protocol):
     def list_keys(self) -> list[str]: ...
 
 
-class InMemoryLightningStore:
-    """Deterministic thread-safe in-memory checkpoint store for zero-GPU Lightning testing."""
+_ST_DTYPE_TO_TOKEN: dict[str, str] = {
+    "bf16": "BF16",
+    "bfloat16": "BF16",
+    "fp16": "F16",
+    "float16": "F16",
+    "f16": "F16",
+    "fp32": "F32",
+    "float32": "F32",
+    "f32": "F32",
+    "fp8_e4m3": "F8_E4M3",
+    "f8_e4m3": "F8_E4M3",
+    "fp8_e5m2": "F8_E5M2",
+    "f8_e5m2": "F8_E5M2",
+    "int8": "I8",
+    "i8": "I8",
+    "u8": "U8",
+    "uint8": "U8",
+}
+_ST_TOKEN_TO_DTYPE: dict[str, str] = {
+    "BF16": "bf16",
+    "F16": "fp16",
+    "F32": "fp32",
+    "F8_E4M3": "fp8_e4m3",
+    "F8_E5M2": "fp8_e5m2",
+    "I8": "int8",
+    "U8": "u8",
+}
 
-    def __init__(self) -> None:
+
+class InMemoryLightningStore:
+    """Deterministic thread-safe in-memory checkpoint store with optional native delta compression."""
+
+    def __init__(self, *, use_native: Optional[bool] = None) -> None:
         self._lock = threading.RLock()
-        self._entries: dict[str, tuple[dict[str, Any], str]] = {}
+        self._use_native = use_native
+        self._entries: dict[
+            str, tuple[dict[str, Any], str, dict[str, tuple[str, bytes, int]]]
+        ] = {}
         self.flush_count: int = 0
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     @staticmethod
     def _digest(obj: Mapping[str, Any]) -> str:
@@ -88,15 +126,35 @@ class InMemoryLightningStore:
         if storage_options:
             snap["_epochfork_storage_options"] = copy.deepcopy(dict(storage_options))
         checksum = self._digest(snap)
+        compressed_blobs: dict[str, tuple[str, bytes, int]] = {}
+        native = _get_native(self._use_native)
+        if native is not None and isinstance(snap.get("state_dict"), dict):
+            sd = snap["state_dict"]
+            for k, v in list(sd.items()):
+                if isinstance(v, (bytes, bytearray)) and len(v) > 0:
+                    raw = bytes(v)
+                    enc, comp = native.py_encode_delta_v2("u8", raw, None, 3)
+                    compressed_blobs[str(k)] = (str(enc), bytes(comp), len(raw))
+                    sd[k] = None
         with self._lock:
-            self._entries[path_key] = (snap, checksum)
+            self._entries[path_key] = (snap, checksum, compressed_blobs)
         return checksum
 
     def read(self, path_key: str, *, verify_checksum: bool) -> dict[str, Any]:
         with self._lock:
             if path_key not in self._entries:
                 raise FileNotFoundError(f"checkpoint not found: {path_key}")
-            snap, expected = self._entries[path_key]
+            snap_stored, expected, compressed_blobs = self._entries[path_key]
+            snap = copy.deepcopy(snap_stored)
+            if compressed_blobs and isinstance(snap.get("state_dict"), dict):
+                native = _get_native(use_native=True)
+                if native is None:
+                    raise RuntimeError(
+                        "native extension `epochfork._native` required to decode Lightning blob"
+                    )
+                sd = snap["state_dict"]
+                for k, (enc, comp, raw_len) in compressed_blobs.items():
+                    sd[k] = bytes(native.py_decode_delta_v2("u8", enc, comp, None, int(raw_len)))
             if verify_checksum:
                 actual = self._digest(snap)
                 check_invariant(
@@ -104,7 +162,7 @@ class InMemoryLightningStore:
                     actual == expected,
                     f"checkpoint integrity check failed for {path_key}",
                 )
-            return copy.deepcopy(snap)
+            return snap
 
     def remove(self, path_key: str) -> None:
         with self._lock:
@@ -128,15 +186,102 @@ class EpochForkLightningCheckpointIO:
         config: Optional[LightningAdapterConfig] = None,
         *,
         store: Optional[LightningStoreBackend] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         self.config = config if config is not None else LightningAdapterConfig()
         self.config.validate()
+        self._use_native = use_native
         self.store: LightningStoreBackend = (
-            store if store is not None else InMemoryLightningStore()
+            store if store is not None else InMemoryLightningStore(use_native=use_native)
         )
         self.preemption_requested: bool = False
         self.saved_paths: list[str] = []
         self.teardown_called: bool = False
+
+    @property
+    def using_native(self) -> bool:
+        if hasattr(self.store, "using_native"):
+            return bool(getattr(self.store, "using_native"))
+        return _get_native(self._use_native) is not None
+
+    def save_safetensors(
+        self,
+        path: Union[str, Path],
+        tensors: Sequence[tuple[str, str, Sequence[int], bytes]],
+        *,
+        metadata: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        """Writes tensors to SafeTensors v1 format using Rust `py_write_safetensors` when available."""
+        dest = Path(path)
+        native = _get_native(self._use_native)
+        meta_pairs = [(str(k), str(v)) for k, v in (metadata or {}).items()]
+        if native is not None:
+            specs = [
+                (str(name), str(dtype), [int(d) for d in shape], bytes(raw))
+                for name, dtype, shape, raw in tensors
+            ]
+            native.py_write_safetensors(str(dest), specs, meta_pairs or None)
+            return
+
+        # Pure-Python SafeTensors v1 fallback
+        header: dict[str, Any] = {}
+        if meta_pairs:
+            header["__metadata__"] = dict(meta_pairs)
+        offset = 0
+        payload_chunks: list[bytes] = []
+        for name, dtype, shape, raw in tensors:
+            raw_b = bytes(raw)
+            token = _ST_DTYPE_TO_TOKEN.get(str(dtype).strip().lower())
+            if token is None:
+                raise ValueError(f"unsupported SafeTensors dtype '{dtype}'")
+            end = offset + len(raw_b)
+            header[str(name)] = {
+                "dtype": token,
+                "shape": [int(d) for d in shape],
+                "data_offsets": [offset, end],
+            }
+            payload_chunks.append(raw_b)
+            offset = end
+        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("wb") as f:
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            for chunk in payload_chunks:
+                f.write(chunk)
+
+    def load_safetensors(self, path: Union[str, Path]) -> dict[str, Any]:
+        """Reads SafeTensors v1 file using Rust `py_read_safetensors` when available."""
+        src = Path(path)
+        native = _get_native(self._use_native)
+        if native is not None:
+            raw_out = native.py_read_safetensors(str(src))
+            return {
+                "metadata": dict(raw_out["metadata"]),
+                "tensors": {
+                    k: {
+                        "dtype": str(v["dtype"]),
+                        "shape": list(v["shape"]),
+                        "bytes": bytes(v["bytes"]),
+                    }
+                    for k, v in raw_out["tensors"].items()
+                },
+            }
+
+        data = src.read_bytes()
+        (header_len,) = struct.unpack_from("<Q", data, 0)
+        header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
+        base_off = 8 + header_len
+        meta = dict(header.pop("__metadata__", {}))
+        tensors_out: dict[str, dict[str, Any]] = {}
+        for name, info in header.items():
+            start, end = info["data_offsets"]
+            tensors_out[name] = {
+                "dtype": _ST_TOKEN_TO_DTYPE.get(info["dtype"], info["dtype"].lower()),
+                "shape": list(info["shape"]),
+                "bytes": data[base_off + start : base_off + end],
+            }
+        return {"metadata": meta, "tensors": tensors_out}
 
     def save_checkpoint(
         self,
@@ -211,20 +356,29 @@ class EpochForkLightningCallback:
         *,
         preempt_path_template: str = "preempt_step_{step}.ckpt",
         on_spike: Optional[Callable[[SpikeEvent], None]] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         self.checkpoint_io = checkpoint_io
         self.preempt_path_template = preempt_path_template
         self.on_spike = on_spike
         cfg = checkpoint_io.config
+        effective_use_native = (
+            use_native if use_native is not None else getattr(checkpoint_io, "_use_native", None)
+        )
         self.watchdog = OnlineMadWatchdog(
             spike_sigma=cfg.spike_sigma,
             warmup=cfg.mad_warmup,
             window=cfg.mad_window,
+            use_native=effective_use_native,
         )
         self.lineage_entries: list[dict[str, Any]] = []
         self.spikes: list[SpikeEvent] = []
         self.preempt_flushes: list[str] = []
         self.last_ckpt_step: Optional[int] = None
+
+    @property
+    def using_native(self) -> bool:
+        return self.checkpoint_io.using_native or self.watchdog.using_native
 
     def _build_emergency_checkpoint(self, trainer: Any, pl_module: Any) -> dict[str, Any]:
         step = int(getattr(trainer, "global_step", 0))

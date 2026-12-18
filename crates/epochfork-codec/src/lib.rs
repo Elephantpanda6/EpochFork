@@ -92,6 +92,7 @@ mod tests {
 
     #[test]
     fn all_seven_dtypes_bit_exact_roundtrip_and_ieee754_corners() {
+        let _guard = TEST_DEBUG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. FP32 IEEE-754 corners: +0.0, -0.0, subnormals, +/-Inf, qNaN, sNaN, -NaN, normals
         let fp32_corners: Vec<u32> = vec![
             0x0000_0000, // +0.0
@@ -247,6 +248,7 @@ mod tests {
 
     #[test]
     fn identical_to_base_zero_byte_skip_and_validation() {
+        let _guard = TEST_DEBUG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for dt in [
             Dtype::Bf16,
             Dtype::Fp16,
@@ -281,6 +283,13 @@ mod tests {
     fn delta_codec_failpoint_and_zstd_bomb_protection() {
         {
             let _guard = TEST_DEBUG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            struct ClearGuard;
+            impl Drop for ClearGuard {
+                fn drop(&mut self) {
+                    clear_failpoint("codec.delta.encode");
+                }
+            }
+            let _fp_clear = ClearGuard;
             register_failpoint(
                 "codec.delta.encode",
                 FailpointAction::Error("injected_delta_err".into()),

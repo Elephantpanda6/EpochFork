@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "scope": "EpochFork Waves 0-9 full 18-crate workspace + Zig x64/ARM64 + CUDA 13.0 v1/v2 fatbins + Python 10 adapters + live L4 GPU E2E",
+  "schema_version": 2,
+  "scope": "EpochFork Waves 0-9 full 18-crate workspace + Zig v2 FFI & CUDA v2 fatbin wiring + PyO3 v2 bridge & native adapters + loopback S3 + multi-rank torch.distributed + live L4 & T4 GPU E2E",
   "toolchain": {
     "rustc": "1.100.1",
     "zig": "0.17.1",
@@ -9,36 +9,40 @@
     "rustflags": "-D warnings",
     "invariant_mode": "strict"
   },
-  "cpu_session": {
+  "production_gap_closure_session": {
+    "hardware": "NVIDIA Tesla T4 (sm_75, 14912 MiB) + x86_64_v4 (AVX-512)",
     "all_passed": true,
     "steps": {
-      "zig_wave0_x64_test": { "ok": true, "passed": 9, "sec": 7.46 },
-      "zig_wave1_9_x64_fast_v2_test": { "ok": true, "passed": 8, "sec": 19.01 },
-      "zig_wave1_9_arm64_cross_build": { "ok": true, "sec": 2.05 },
-      "cargo_check_workspace": { "ok": true, "crates": 18, "warnings": 0, "new_external_crates": [], "sec": 0.23 },
-      "cargo_test_workspace": { "ok": true, "total_passed": 217, "failed": 0, "sec": 9.86 },
-      "cargo_test_scalar_backend": { "ok": true, "total_passed": 45, "failed": 0, "sec": 0.41 },
-      "cargo_build_cli_release": { "ok": true, "sec": 0.07 },
-      "cli_v2_smoke_and_parity": { "ok": true, "parity_ok": true, "sec": 0.05 },
-      "pytest_pure_python_normal": { "ok": true, "passed": 16, "sec": 1.25 },
-      "pytest_pure_python_opt": { "ok": true, "passed": 16, "sec": 1.3 }
+      "zig_build_test_unified": { "ok": true, "passed": 17, "wave0": 9, "fast_v2": 8 },
+      "zig_fast_v2_release_safe": { "ok": true, "passed": 8 },
+      "zig_arm64_cross_build": { "ok": true },
+      "cargo_check_workspace": { "ok": true, "crates": 18, "warnings": 0, "new_external_crates": [] },
+      "cargo_test_workspace": { "ok": true, "total_passed": 221, "failed": 0, "includes": ["loopback_s3_sigv4_range_multipart_nvme", "v2_zig_ffi_7dtype_parity", "cuda_v2_kernels_parity"] },
+      "cargo_test_scalar_backend": { "ok": true, "failed": 0 },
+      "cli_v2_smoke_and_parity": { "ok": true, "parity_ok": true },
+      "pytest_pure_python_normal": { "ok": true, "passed": 16 },
+      "pytest_pure_python_opt": { "ok": true, "passed": 16 },
+      "cuda_v1_v2_fatbin_build": { "ok": true, "v1_bytes": 142544, "v2_bytes": 330752, "v2_manifest_exists": true, "sec": 8.17 },
+      "cargo_test_gpu_crates": { "ok": true, "total_passed": 77, "failed": 0, "sec": 23.49 },
+      "maturin_wheel_build": { "ok": true, "wheel": "epochfork-0.1.0-cp313-cp313-manylinux_2_34_x86_64.whl", "sec": 131.78 },
+      "pytest_all_gpu_normal": { "ok": true, "passed": 50, "failed": 0, "sec": 36.51, "includes": ["test_production_integrations.py", "torch_distributed_2rank_gloo_fsdp2", "live_cuda_v2_fatbin_parity", "native_pyo3_adapters_parity"] },
+      "pytest_all_gpu_opt": { "ok": true, "passed": 50, "failed": 0, "sec": 34.58 },
+      "live_gpu_validation_e2e": { "ok": true, "sec": 45.14 }
+    },
+    "live_gpu_e2e_metrics": {
+      "bf16_hi_zero_pct": 99.9,
+      "gpu_kernel_524k_bf16_ms": 0.55,
+      "llama_109m_packing_density_pct": 98.9,
+      "llama_109m_train_tok_per_sec": 3526.4,
+      "llama_109m_delta_compression_ratio": 2.13,
+      "llama_109m_bit_exact_restore": true,
+      "sigkill_elastic_exact_docs": 96,
+      "tls13_spike_culprit_doc_id": 55
     }
   },
-  "gpu_session": {
+  "baseline_l4_gpu_session": {
     "hardware": "NVIDIA L4 (sm_89, 23034 MiB) + x86_64_v4 (AVX-512)",
     "all_passed": true,
-    "steps": {
-      "nvcc_check": { "ok": true, "cuda_version": "13.0" },
-      "cuda_v1_fatbin_build": { "ok": true, "fatbin_bytes": 142544, "sec": 2.96 },
-      "cuda_v2_fatbin_build": { "ok": true, "fatbin_bytes": 330752, "sec": 3.81 },
-      "cargo_test_gpu_crates": { "ok": true, "total_passed": 49, "failed": 0, "sec": 11.51 },
-      "maturin_wheel_build": { "ok": true, "wheel": "epochfork-0.1.0-cp313-cp313-manylinux_2_34_x86_64.whl", "sec": 35.71 },
-      "wheel_install": { "ok": true, "sec": 5.64 },
-      "python_hw_info_cuda": { "ok": true, "sec": 0.22 },
-      "pytest_all_gpu_normal": { "ok": true, "passed": 44, "sec": 26.96 },
-      "pytest_all_gpu_opt": { "ok": true, "passed": 44, "sec": 28.1 },
-      "live_gpu_validation_e2e": { "ok": true, "sec": 29.94 }
-    },
     "live_gpu_e2e_metrics": {
       "bf16_hi_zero_pct": 99.9,
       "gpu_kernel_524k_bf16_ms": 0.53,

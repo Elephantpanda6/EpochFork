@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
+from epochfork.adapters import _get_native
 from epochfork.adapters.torchtitan import (
     InMemoryTitanCheckpointer,
     OnlineMadWatchdog,
@@ -75,13 +76,19 @@ class EpochForkHfDataset:
         pad_token_id: int = 0,
         ignore_index: int = -100,
         include_lineage_meta: bool = True,
+        use_native: Optional[bool] = None,
     ) -> None:
         self.source = source
         self.shift_labels = bool(shift_labels)
         self.pad_token_id = int(pad_token_id)
         self.ignore_index = int(ignore_index)
         self.include_lineage_meta = bool(include_lineage_meta)
+        self._use_native = use_native
         self.last_batch_meta: dict[str, Any] = {}
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def _build_labels(self, input_ids: Sequence[int]) -> list[int]:
         if not self.shift_labels:
@@ -182,9 +189,11 @@ class EpochForkTrainerCallback:
         checkpointer: Optional[TitanCheckpointerProtocol] = None,
         dataset: Optional[EpochForkHfDataset] = None,
         on_blame_exported: Optional[Callable[[dict[str, Any]], None]] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
+        self._use_native = use_native
         self.checkpointer: TitanCheckpointerProtocol = (
             checkpointer if checkpointer is not None else InMemoryTitanCheckpointer()
         )
@@ -194,12 +203,17 @@ class EpochForkTrainerCallback:
             spike_sigma=config.spike_sigma,
             warmup=config.mad_warmup,
             window=config.mad_window,
+            use_native=use_native,
         )
         self.last_ckpt_step: Optional[int] = None
         self.saved_steps: list[int] = []
         self.exported_blames: list[dict[str, Any]] = []
         self.train_started: bool = False
         self.train_ended: bool = False
+
+    @property
+    def using_native(self) -> bool:
+        return self.watchdog.using_native
 
     def _current_meta(self) -> dict[str, Any]:
         if self.dataset is not None:

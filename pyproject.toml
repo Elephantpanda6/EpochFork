@@ -27,6 +27,7 @@ module-name = "epochfork._native"
 features = ["pyo3/extension-module"]
 include = [
     { path = "kernels/cuda/epochfork_kernels.fatbin", format = ["sdist", "wheel"] },
+    { path = "kernels/cuda/epochfork_v2_kernels.fatbin", format = ["sdist", "wheel"] },
     { path = "kernels/cuda/*.manifest.json", format = ["sdist", "wheel"] },
 ]
 

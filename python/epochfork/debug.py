@@ -478,36 +478,68 @@ def _sync_failpoints_env_locked() -> None:
         os.environ.pop("EPOCHFORK_FAILPOINT", None)
 
 
+def _try_get_native_for_sync() -> Any:
+    """Returns `epochfork._native` if loaded or importable; returns `None` if not built."""
+    mod = sys.modules.get("epochfork._native")
+    if mod is not None:
+        return mod
+    try:
+        import epochfork._native as native_mod
+
+        return native_mod
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("epochfork._native", "_native"):
+            raise
+        return None
+
+
 def register_failpoint(
     name: str,
     action: Union[str, FailpointAction, Callable[[str], Any]] = "err:injected",
     *,
     sync_env: bool = False,
+    sync_rust: bool = False,
 ) -> None:
     """Registers a deterministic failpoint action under `name`."""
     if not name or not name.strip():
         raise ValueError("failpoint name must be non-empty")
+    key = name.strip()
     parsed = FailpointAction.from_spec(action)
     with _LOCK:
-        _FAILPOINTS[name.strip()] = parsed
+        _FAILPOINTS[key] = parsed
         if sync_env:
             _sync_failpoints_env_locked()
+    if sync_rust:
+        spec = parsed.to_env_spec()
+        if spec is not None:
+            native = _try_get_native_for_sync()
+            if native is not None and callable(getattr(native, "py_register_failpoint", None)):
+                native.py_register_failpoint(key, spec)
 
 
-def clear_failpoint(name: str, *, sync_env: bool = False) -> None:
+def clear_failpoint(name: str, *, sync_env: bool = False, sync_rust: bool = False) -> None:
     """Removes a previously registered failpoint."""
+    key = name.strip()
     with _LOCK:
-        _FAILPOINTS.pop(name.strip(), None)
+        _FAILPOINTS.pop(key, None)
         if sync_env:
             _sync_failpoints_env_locked()
+    if sync_rust:
+        native = _try_get_native_for_sync()
+        if native is not None and callable(getattr(native, "py_clear_failpoint", None)):
+            native.py_clear_failpoint(key)
 
 
-def clear_all_failpoints(*, sync_env: bool = False) -> None:
+def clear_all_failpoints(*, sync_env: bool = False, sync_rust: bool = False) -> None:
     """Clears all armed failpoints."""
     with _LOCK:
         _FAILPOINTS.clear()
         if sync_env:
             os.environ.pop("EPOCHFORK_FAILPOINT", None)
+    if sync_rust:
+        native = _try_get_native_for_sync()
+        if native is not None and callable(getattr(native, "py_clear_all_failpoints", None)):
+            native.py_clear_all_failpoints()
 
 
 def list_failpoints() -> list[str]:
@@ -551,12 +583,16 @@ def failpoint(
     action: Union[str, FailpointAction, Callable[[str], Any]] = "err:injected",
     *,
     sync_env: bool = False,
+    sync_rust: bool = False,
 ) -> Iterator[str]:
     """Context manager arming failpoint `name` for deterministic fault injection in tests."""
     if not name or not name.strip():
         raise ValueError("failpoint name must be non-empty")
     key = name.strip()
     parsed = FailpointAction.from_spec(action)
+    rust_native: Any = None
+    rust_synced = False
+    prev_rust_spec: Optional[str] = None
     with _LOCK:
         had_prev = key in _FAILPOINTS
         prev_action = _FAILPOINTS.get(key)
@@ -564,6 +600,17 @@ def failpoint(
         _FAILPOINTS[key] = parsed
         if sync_env:
             _sync_failpoints_env_locked()
+    if sync_rust:
+        spec = parsed.to_env_spec()
+        if spec is not None:
+            rust_native = _try_get_native_for_sync()
+            if rust_native is not None and callable(
+                getattr(rust_native, "py_register_failpoint", None)
+            ):
+                if callable(getattr(rust_native, "py_list_failpoints", None)):
+                    prev_rust_spec = dict(rust_native.py_list_failpoints()).get(key)
+                rust_native.py_register_failpoint(key, spec)
+                rust_synced = True
     try:
         yield key
     finally:
@@ -577,6 +624,11 @@ def failpoint(
                     os.environ.pop("EPOCHFORK_FAILPOINT", None)
                 else:
                     os.environ["EPOCHFORK_FAILPOINT"] = prev_env
+        if rust_synced and rust_native is not None:
+            if prev_rust_spec is not None and prev_rust_spec != "armed":
+                rust_native.py_register_failpoint(key, prev_rust_spec)
+            elif callable(getattr(rust_native, "py_clear_failpoint", None)):
+                rust_native.py_clear_failpoint(key)
 
 
 def record_event(
@@ -1070,6 +1122,14 @@ def dump_python_diagnostics(
         "pytorch": _collect_pytorch_state_no_cuda_init(),
         "events": [ev.to_dict() for ev in events],
     }
+    native_mod = sys.modules.get("epochfork._native")
+    if native_mod is not None:
+        dump_rust_fn = getattr(native_mod, "py_dump_rust_diagnostics_json", None)
+        if callable(dump_rust_fn):
+            try:
+                payload["rust_diagnostics"] = json.loads(dump_rust_fn())
+            except Exception as exc:
+                payload["rust_diagnostics_error"] = str(exc)
     if as_json:
         return json.dumps(payload, indent=2, sort_keys=True)
     return payload

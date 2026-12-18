@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -378,11 +379,21 @@ class _StagePayload:
 class PipelineStageCheckpointCoordinator:
     """Coordinates atomic multi-stage pipeline-parallel checkpoint commits across PP ranks."""
 
-    def __init__(self, mesh: MegatronMeshDescriptor) -> None:
+    def __init__(
+        self,
+        mesh: MegatronMeshDescriptor,
+        *,
+        use_native: Optional[bool] = None,
+    ) -> None:
         self.mesh = mesh
+        self._use_native = use_native
         self._lock = threading.RLock()
         self._staged: dict[int, dict[tuple[int, int], _StagePayload]] = {}
         self._committed: dict[int, dict[str, Any]] = {}
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def stage_pp_checkpoint(
         self,
@@ -467,15 +478,87 @@ class PipelineStageCheckpointCoordinator:
 class MegatronAdapter:
     """Unified Megatron-LM / Megatron-Core adapter for EpochFork."""
 
-    def __init__(self, config: MegatronMeshConfig) -> None:
+    def __init__(
+        self,
+        config: MegatronMeshConfig,
+        *,
+        use_native: Optional[bool] = None,
+    ) -> None:
         config.validate()
         self.config = config
+        self._use_native = use_native
         self.mesh = MegatronMeshDescriptor(config)
         self.dataset_bridge = MegatronIndexedDatasetBridge()
-        self.pp_coordinator = PipelineStageCheckpointCoordinator(self.mesh)
+        self.pp_coordinator = PipelineStageCheckpointCoordinator(
+            self.mesh, use_native=use_native
+        )
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def rank_coord(self, rank: int) -> Rank4DCoord:
         return self.mesh.coord_of(rank)
 
     def mesh_manifest(self) -> dict[str, Any]:
         return self.mesh.to_manifest()
+
+    def reshard_tensor_bytes(
+        self,
+        tensor_name: str,
+        global_shape: Sequence[int],
+        dtype: str,
+        src_shards: Sequence[tuple[Sequence[int], Sequence[int], bytes]],
+        dst_specs: Sequence[tuple[Sequence[int], Sequence[int]]],
+    ) -> list[bytes]:
+        """Reshards TP/PP tensor shard bytes via Rust `py_execute_reshard_bytes` when available."""
+        native = _get_native(self._use_native)
+        if native is not None:
+            res = native.py_execute_reshard_bytes(
+                tensor_name,
+                [int(d) for d in global_shape],
+                dtype,
+                [
+                    ([int(o) for o in off], [int(s) for s in shp], bytes(raw))
+                    for off, shp, raw in src_shards
+                ],
+                [([int(o) for o in off], [int(s) for s in shp]) for off, shp in dst_specs],
+            )
+            return [bytes(b) for b in res]
+        from epochfork.adapters.fsdp2 import _DTYPE_STRUCT, _copy_nd_slice_bytes
+
+        _, itemsize = _DTYPE_STRUCT.get(dtype.lower(), ("f", 4))
+        outputs: list[bytes] = []
+        for dst_off, dst_shp in dst_specs:
+            d_off = tuple(int(x) for x in dst_off)
+            d_shp = tuple(int(x) for x in dst_shp)
+            total = 1
+            for dim in d_shp:
+                total *= dim
+            dst_buf = bytearray(total * itemsize)
+            for src_off, src_shp, src_raw in src_shards:
+                s_off = tuple(int(x) for x in src_off)
+                s_shp = tuple(int(x) for x in src_shp)
+                s_slices: list[tuple[int, int]] = []
+                d_slices: list[tuple[int, int]] = []
+                overlaps = True
+                for so, sl, do, dl in zip(s_off, s_shp, d_off, d_shp):
+                    lo = max(so, do)
+                    hi = min(so + sl, do + dl)
+                    if hi <= lo:
+                        overlaps = False
+                        break
+                    s_slices.append((lo - so, hi - so))
+                    d_slices.append((lo - do, hi - do))
+                if overlaps:
+                    _copy_nd_slice_bytes(
+                        bytes(src_raw),
+                        s_shp,
+                        tuple(s_slices),
+                        dst_buf,
+                        d_shp,
+                        tuple(d_slices),
+                        itemsize,
+                    )
+            outputs.append(bytes(dst_buf))
+        return outputs

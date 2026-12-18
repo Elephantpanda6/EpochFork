@@ -7,7 +7,7 @@ pub use driver::{
     CuStream, CudaContextHandle, CudaDeviceInfo, CudaError, CudaEvent, CudaFunction, CudaModule,
     CudaStream, DeviceBuffer, PinnedBuffer,
 };
-pub use kernels::EpochForkGpuKernels;
+pub use kernels::{EpochForkGpuKernels, EpochForkGpuKernelsV2};
 pub use pool::{
     BorrowedCudaStream, CudaGraphGuard, DeviceRingPool, DeviceRingSlot, IpcBufferHandle,
     PinnedSlabGuard, PinnedSlabPool, PoolConfig,
@@ -27,6 +27,15 @@ mod tests {
             .join("kernels")
             .join("cuda")
             .join("epochfork_kernels.fatbin")
+    }
+
+    fn v2_fatbin_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("kernels")
+            .join("cuda")
+            .join("epochfork_v2_kernels.fatbin")
     }
 
     fn require_gpu() -> Option<i32> {
@@ -671,6 +680,456 @@ mod tests {
                     .unwrap();
             assert_ne!(gpu_flipped, gpu_hash, "1-bit flip must change GPU checksum");
             assert_eq!(gpu_flipped, cpu_ref(&words));
+        }
+    }
+
+    #[test]
+    fn wave1_9_cuda_v2_kernels_parity_and_manifest() {
+        let cuda_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("kernels")
+            .join("cuda");
+        let v2_manifest_path = cuda_dir.join("v2_fatbin.manifest.json");
+        let v2_src_path = cuda_dir.join("src").join("v2_kernels.cu");
+        let v2_fb_path = v2_fatbin_path();
+
+        if v2_manifest_path.is_file() {
+            let manifest_str = std::fs::read_to_string(&v2_manifest_path)
+                .expect("failed to read kernels/cuda/v2_fatbin.manifest.json");
+            let src_sha =
+                sha256_hex(&std::fs::read(&v2_src_path).expect("v2_kernels.cu must exist"));
+            let fb_sha = sha256_hex(
+                &std::fs::read(&v2_fb_path).expect("epochfork_v2_kernels.fatbin must exist"),
+            );
+            assert!(
+                manifest_str.contains(&format!("\"source_sha256\": \"{src_sha}\"")),
+                "v2_fatbin.manifest.json source_sha256 mismatch (actual {src_sha}):\n{manifest_str}"
+            );
+            assert!(
+                manifest_str.contains(&format!("\"fatbin_sha256\": \"{fb_sha}\"")),
+                "v2_fatbin.manifest.json fatbin_sha256 mismatch (actual {fb_sha}):\n{manifest_str}"
+            );
+            assert!(
+                manifest_str.contains("sm_89"),
+                "v2 manifest missing sm_89:\n{manifest_str}"
+            );
+        }
+
+        if require_gpu().is_none() {
+            return;
+        }
+
+        let ctx = CudaContextHandle::retain_primary(0).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let kernels = EpochForkGpuKernelsV2::load_from_file(ctx.clone(), &v2_fb_path).unwrap();
+        assert_eq!(kernels.context().ordinal(), 0);
+
+        let n: usize = 1029; // exercises both vectorized fast paths and scalar/odd tails
+
+        // 1. unpack_u16_vec4_to_i64
+        {
+            let mut h_src = ctx.alloc_pinned(n * 2).unwrap();
+            let mut h_dst = ctx.alloc_pinned(n * 8).unwrap();
+            for (i, c) in h_src.as_mut_slice().chunks_exact_mut(2).enumerate() {
+                let val = ((i * 37 + 13) & 0xFFFF) as u16;
+                c.copy_from_slice(&val.to_le_bytes());
+            }
+            let d_src = ctx.alloc_device(n * 2).unwrap();
+            let d_dst = ctx.alloc_device(n * 8).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_src, &h_src, n * 2).unwrap();
+                kernels
+                    .unpack_u16_vec4_to_i64(&stream, d_src.device_ptr(), d_dst.device_ptr(), n as u64)
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_dst, &d_dst, n * 8).unwrap();
+            }
+            stream.synchronize().unwrap();
+            for (i, c) in h_dst.as_slice().chunks_exact(8).enumerate() {
+                let expected = ((i * 37 + 13) & 0xFFFF) as i64;
+                assert_eq!(i64::from_le_bytes(c.try_into().unwrap()), expected);
+            }
+        }
+
+        // 2. unpack_u20_to_i64 (20-bit bit-packed tokens, odd length)
+        {
+            let packed_bytes = (n * 5).div_ceil(2);
+            let mut h_src = ctx.alloc_pinned(packed_bytes).unwrap();
+            let mut h_dst = ctx.alloc_pinned(n * 8).unwrap();
+            let src_tokens: Vec<u32> = (0..n).map(|i| ((i * 971 + 7) & 0xF_FFFF) as u32).collect();
+            let buf = h_src.as_mut_slice();
+            for pair in 0..(n / 2) {
+                let t0 = src_tokens[2 * pair];
+                let t1 = src_tokens[2 * pair + 1];
+                let off = pair * 5;
+                buf[off] = (t0 & 0xFF) as u8;
+                buf[off + 1] = ((t0 >> 8) & 0xFF) as u8;
+                buf[off + 2] = (((t0 >> 16) & 0x0F) | ((t1 & 0x0F) << 4)) as u8;
+                buf[off + 3] = ((t1 >> 4) & 0xFF) as u8;
+                buf[off + 4] = ((t1 >> 12) & 0xFF) as u8;
+            }
+            if n % 2 == 1 {
+                let t_last = src_tokens[n - 1];
+                let off = (n / 2) * 5;
+                buf[off] = (t_last & 0xFF) as u8;
+                buf[off + 1] = ((t_last >> 8) & 0xFF) as u8;
+                buf[off + 2] = ((t_last >> 16) & 0x0F) as u8;
+            }
+            let d_src = ctx.alloc_device(packed_bytes).unwrap();
+            let d_dst = ctx.alloc_device(n * 8).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_src, &h_src, packed_bytes).unwrap();
+                kernels
+                    .unpack_u20_to_i64(&stream, d_src.device_ptr(), d_dst.device_ptr(), n as u64)
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_dst, &d_dst, n * 8).unwrap();
+            }
+            stream.synchronize().unwrap();
+            for (i, c) in h_dst.as_slice().chunks_exact(8).enumerate() {
+                assert_eq!(i64::from_le_bytes(c.try_into().unwrap()), src_tokens[i] as i64);
+            }
+        }
+
+        // 3. unpack_u32_to_i64
+        {
+            let mut h_src = ctx.alloc_pinned(n * 4).unwrap();
+            let mut h_dst = ctx.alloc_pinned(n * 8).unwrap();
+            for (i, c) in h_src.as_mut_slice().chunks_exact_mut(4).enumerate() {
+                let val = 100_000u32.wrapping_add((i as u32).wrapping_mul(17));
+                c.copy_from_slice(&val.to_le_bytes());
+            }
+            let d_src = ctx.alloc_device(n * 4).unwrap();
+            let d_dst = ctx.alloc_device(n * 8).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_src, &h_src, n * 4).unwrap();
+                kernels
+                    .unpack_u32_to_i64(&stream, d_src.device_ptr(), d_dst.device_ptr(), n as u64)
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_dst, &d_dst, n * 8).unwrap();
+            }
+            stream.synchronize().unwrap();
+            for (i, c) in h_dst.as_slice().chunks_exact(8).enumerate() {
+                let expected = 100_000u32.wrapping_add((i as u32).wrapping_mul(17)) as i64;
+                assert_eq!(i64::from_le_bytes(c.try_into().unwrap()), expected);
+            }
+        }
+
+        // 4. delta_encode_fp16_gpu & delta_decode_fp16_gpu vs epochfork_core::v2_delta_*_fp16
+        {
+            let corners: [u16; 10] = [
+                0x0000, 0x8000, 0x0001, 0x8001, 0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E00, 0xFFFF,
+            ];
+            let mut h_cur = ctx.alloc_pinned(n * 2).unwrap();
+            let mut h_base = ctx.alloc_pinned(n * 2).unwrap();
+            for i in 0..n {
+                let b = if i < corners.len() {
+                    corners[i]
+                } else {
+                    (i as u16).wrapping_mul(251)
+                };
+                let c = if i < corners.len() {
+                    corners[(i + 3) % corners.len()]
+                } else {
+                    b.wrapping_add((i % 7) as u16)
+                };
+                h_base.as_mut_slice()[2 * i..2 * i + 2].copy_from_slice(&b.to_le_bytes());
+                h_cur.as_mut_slice()[2 * i..2 * i + 2].copy_from_slice(&c.to_le_bytes());
+            }
+            let mut cpu_planes = vec![0u8; n * 2];
+            epochfork_core::v2_delta_encode_fp16(
+                h_cur.as_slice(),
+                h_base.as_slice(),
+                &mut cpu_planes,
+            )
+            .unwrap();
+
+            let d_cur = ctx.alloc_device(n * 2).unwrap();
+            let d_base = ctx.alloc_device(n * 2).unwrap();
+            let d_hi = ctx.alloc_device(n).unwrap();
+            let d_lo = ctx.alloc_device(n).unwrap();
+            let d_out = ctx.alloc_device(n * 2).unwrap();
+            let mut h_hi = ctx.alloc_pinned(n).unwrap();
+            let mut h_lo = ctx.alloc_pinned(n).unwrap();
+            let mut h_out = ctx.alloc_pinned(n * 2).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_cur, &h_cur, n * 2).unwrap();
+                stream.copy_htod_async(&d_base, &h_base, n * 2).unwrap();
+                kernels
+                    .delta_encode_fp16_gpu(
+                        &stream,
+                        d_cur.device_ptr(),
+                        d_base.device_ptr(),
+                        d_hi.device_ptr(),
+                        d_lo.device_ptr(),
+                        n as u64,
+                    )
+                    .unwrap();
+                kernels
+                    .delta_decode_fp16_gpu(
+                        &stream,
+                        d_hi.device_ptr(),
+                        d_lo.device_ptr(),
+                        d_base.device_ptr(),
+                        d_out.device_ptr(),
+                        n as u64,
+                    )
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_hi, &d_hi, n).unwrap();
+                stream.copy_dtoh_async(&mut h_lo, &d_lo, n).unwrap();
+                stream.copy_dtoh_async(&mut h_out, &d_out, n * 2).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(h_hi.as_slice(), &cpu_planes[..n]);
+            assert_eq!(h_lo.as_slice(), &cpu_planes[n..]);
+            assert_eq!(h_out.as_slice(), h_cur.as_slice());
+
+            let mut cpu_dec = vec![0u8; n * 2];
+            epochfork_core::v2_delta_decode_fp16(&cpu_planes, h_base.as_slice(), &mut cpu_dec)
+                .unwrap();
+            assert_eq!(cpu_dec.as_slice(), h_out.as_slice());
+        }
+
+        // 5. delta_encode_fp32_gpu & delta_decode_fp32_gpu vs epochfork_core::v2_delta_*_fp32
+        {
+            let corners: [u32; 8] = [
+                0x0000_0000,
+                0x8000_0000,
+                0x0000_0001,
+                0x3F80_0000,
+                0xBF80_0000,
+                0x7F80_0000,
+                0xFF80_0000,
+                0x7FC0_1234,
+            ];
+            let mut h_cur = ctx.alloc_pinned(n * 4).unwrap();
+            let mut h_base = ctx.alloc_pinned(n * 4).unwrap();
+            for i in 0..n {
+                let b = if i < corners.len() {
+                    corners[i]
+                } else {
+                    ((i as i32 - 512) as f32 * 0.0625).to_bits()
+                };
+                let c = if i < corners.len() {
+                    corners[(i + 5) % corners.len()]
+                } else {
+                    (f32::from_bits(b) + 1e-4).to_bits()
+                };
+                h_base.as_mut_slice()[4 * i..4 * i + 4].copy_from_slice(&b.to_le_bytes());
+                h_cur.as_mut_slice()[4 * i..4 * i + 4].copy_from_slice(&c.to_le_bytes());
+            }
+            let mut cpu_planes = vec![0u8; n * 4];
+            epochfork_core::v2_delta_encode_fp32(
+                h_cur.as_slice(),
+                h_base.as_slice(),
+                &mut cpu_planes,
+            )
+            .unwrap();
+
+            let d_cur = ctx.alloc_device(n * 4).unwrap();
+            let d_base = ctx.alloc_device(n * 4).unwrap();
+            let d_p3 = ctx.alloc_device(n).unwrap();
+            let d_p2 = ctx.alloc_device(n).unwrap();
+            let d_p1 = ctx.alloc_device(n).unwrap();
+            let d_p0 = ctx.alloc_device(n).unwrap();
+            let d_out = ctx.alloc_device(n * 4).unwrap();
+            let mut h_p3 = ctx.alloc_pinned(n).unwrap();
+            let mut h_p2 = ctx.alloc_pinned(n).unwrap();
+            let mut h_p1 = ctx.alloc_pinned(n).unwrap();
+            let mut h_p0 = ctx.alloc_pinned(n).unwrap();
+            let mut h_out = ctx.alloc_pinned(n * 4).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_cur, &h_cur, n * 4).unwrap();
+                stream.copy_htod_async(&d_base, &h_base, n * 4).unwrap();
+                kernels
+                    .delta_encode_fp32_gpu(
+                        &stream,
+                        d_cur.device_ptr(),
+                        d_base.device_ptr(),
+                        d_p3.device_ptr(),
+                        d_p2.device_ptr(),
+                        d_p1.device_ptr(),
+                        d_p0.device_ptr(),
+                        n as u64,
+                    )
+                    .unwrap();
+                kernels
+                    .delta_decode_fp32_gpu(
+                        &stream,
+                        d_p3.device_ptr(),
+                        d_p2.device_ptr(),
+                        d_p1.device_ptr(),
+                        d_p0.device_ptr(),
+                        d_base.device_ptr(),
+                        d_out.device_ptr(),
+                        n as u64,
+                    )
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_p3, &d_p3, n).unwrap();
+                stream.copy_dtoh_async(&mut h_p2, &d_p2, n).unwrap();
+                stream.copy_dtoh_async(&mut h_p1, &d_p1, n).unwrap();
+                stream.copy_dtoh_async(&mut h_p0, &d_p0, n).unwrap();
+                stream.copy_dtoh_async(&mut h_out, &d_out, n * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(h_p3.as_slice(), &cpu_planes[..n]);
+            assert_eq!(h_p2.as_slice(), &cpu_planes[n..2 * n]);
+            assert_eq!(h_p1.as_slice(), &cpu_planes[2 * n..3 * n]);
+            assert_eq!(h_p0.as_slice(), &cpu_planes[3 * n..]);
+            assert_eq!(h_out.as_slice(), h_cur.as_slice());
+
+            let mut cpu_dec = vec![0u8; n * 4];
+            epochfork_core::v2_delta_decode_fp32(&cpu_planes, h_base.as_slice(), &mut cpu_dec)
+                .unwrap();
+            assert_eq!(cpu_dec.as_slice(), h_out.as_slice());
+        }
+
+        // 6. delta_encode_fp8_gpu & delta_decode_fp8_gpu vs epochfork_core::v2_delta_*_fp8
+        {
+            let mut h_cur = ctx.alloc_pinned(n).unwrap();
+            let mut h_base = ctx.alloc_pinned(n).unwrap();
+            for i in 0..n {
+                h_base.as_mut_slice()[i] = (i & 0xFF) as u8;
+                h_cur.as_mut_slice()[i] = ((i * 13 + 0x7F) & 0xFF) as u8;
+            }
+            let mut cpu_delta = vec![0u8; n];
+            epochfork_core::v2_delta_encode_fp8(
+                h_cur.as_slice(),
+                h_base.as_slice(),
+                &mut cpu_delta,
+            )
+            .unwrap();
+
+            let d_cur = ctx.alloc_device(n).unwrap();
+            let d_base = ctx.alloc_device(n).unwrap();
+            let d_delta = ctx.alloc_device(n).unwrap();
+            let d_out = ctx.alloc_device(n).unwrap();
+            let d_nz = ctx.alloc_device(4).unwrap();
+            let h_zero_u32 = ctx.alloc_pinned(4).unwrap();
+            let mut h_nz = ctx.alloc_pinned(4).unwrap();
+            let mut h_delta = ctx.alloc_pinned(n).unwrap();
+            let mut h_out = ctx.alloc_pinned(n).unwrap();
+            unsafe {
+                stream.copy_htod_async(&d_cur, &h_cur, n).unwrap();
+                stream.copy_htod_async(&d_base, &h_base, n).unwrap();
+                stream.copy_htod_async(&d_nz, &h_zero_u32, 4).unwrap();
+                kernels
+                    .delta_encode_fp8_gpu(
+                        &stream,
+                        d_cur.device_ptr(),
+                        d_base.device_ptr(),
+                        d_delta.device_ptr(),
+                        n as u64,
+                        d_nz.device_ptr(),
+                    )
+                    .unwrap();
+                kernels
+                    .delta_decode_fp8_gpu(
+                        &stream,
+                        d_delta.device_ptr(),
+                        d_base.device_ptr(),
+                        d_out.device_ptr(),
+                        n as u64,
+                    )
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_delta, &d_delta, n).unwrap();
+                stream.copy_dtoh_async(&mut h_out, &d_out, n).unwrap();
+                stream.copy_dtoh_async(&mut h_nz, &d_nz, 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert_eq!(h_delta.as_slice(), cpu_delta.as_slice());
+            assert_eq!(h_out.as_slice(), h_cur.as_slice());
+            let nz_blocks = u32::from_le_bytes(h_nz.as_slice().try_into().unwrap());
+            assert!(nz_blocks > 0, "expected non-zero delta blocks for differing FP8 tensors");
+
+            let mut cpu_dec = vec![0u8; n];
+            epochfork_core::v2_delta_decode_fp8(&cpu_delta, h_base.as_slice(), &mut cpu_dec)
+                .unwrap();
+            assert_eq!(cpu_dec.as_slice(), h_out.as_slice());
+        }
+
+        // 7. build_varlen_sft_cp (CP=2 rank=1 zig-zag slicing + SFT loss-mask bitmap)
+        {
+            // total_tokens = 16, cp_size = 2 -> 4 chunks of 4 tokens:
+            // rank 1 receives chunk 1 [4..8) followed by mirror chunk 2 [8..12)
+            let cu_seqlens: [i32; 3] = [0, 6, 14]; // 2 docs: [0..6), [6..14), pad [14..16)
+            let bitmap: [u8; 2] = [0b1010_1100, 0b0011_0101]; // bits 0..15
+            let mut h_cu = ctx.alloc_pinned(12).unwrap();
+            for (i, &v) in cu_seqlens.iter().enumerate() {
+                h_cu.as_mut_slice()[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut h_bmp = ctx.alloc_pinned(2).unwrap();
+            h_bmp.as_mut_slice().copy_from_slice(&bitmap);
+            let mut h_toks = ctx.alloc_pinned(16 * 8).unwrap();
+            for i in 0..16i64 {
+                h_toks.as_mut_slice()[i as usize * 8..i as usize * 8 + 8]
+                    .copy_from_slice(&(1000 + i).to_le_bytes());
+            }
+
+            let d_cu = ctx.alloc_device(12).unwrap();
+            let d_bmp = ctx.alloc_device(2).unwrap();
+            let d_toks = ctx.alloc_device(16 * 8).unwrap();
+            let d_pos = ctx.alloc_device(8 * 8).unwrap();
+            let d_slots = ctx.alloc_device(8 * 4).unwrap();
+            let d_mask = ctx.alloc_device(8).unwrap();
+            let d_cp_toks = ctx.alloc_device(8 * 8).unwrap();
+            let d_cp_labels = ctx.alloc_device(8 * 8).unwrap();
+
+            let mut h_pos = ctx.alloc_pinned(8 * 8).unwrap();
+            let mut h_slots = ctx.alloc_pinned(8 * 4).unwrap();
+            let mut h_mask = ctx.alloc_pinned(8).unwrap();
+            let mut h_cp_toks = ctx.alloc_pinned(8 * 8).unwrap();
+            let mut h_cp_labels = ctx.alloc_pinned(8 * 8).unwrap();
+
+            unsafe {
+                stream.copy_htod_async(&d_cu, &h_cu, 12).unwrap();
+                stream.copy_htod_async(&d_bmp, &h_bmp, 2).unwrap();
+                stream.copy_htod_async(&d_toks, &h_toks, 16 * 8).unwrap();
+                kernels
+                    .build_varlen_sft_cp(
+                        &stream,
+                        d_cu.device_ptr(),
+                        2,
+                        d_bmp.device_ptr(),
+                        d_toks.device_ptr(),
+                        d_pos.device_ptr(),
+                        d_slots.device_ptr(),
+                        d_mask.device_ptr(),
+                        d_cp_toks.device_ptr(),
+                        d_cp_labels.device_ptr(),
+                        16,
+                        1,
+                        2,
+                    )
+                    .unwrap();
+                stream.copy_dtoh_async(&mut h_pos, &d_pos, 8 * 8).unwrap();
+                stream.copy_dtoh_async(&mut h_slots, &d_slots, 8 * 4).unwrap();
+                stream.copy_dtoh_async(&mut h_mask, &d_mask, 8).unwrap();
+                stream.copy_dtoh_async(&mut h_cp_toks, &d_cp_toks, 8 * 8).unwrap();
+                stream.copy_dtoh_async(&mut h_cp_labels, &d_cp_labels, 8 * 8).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            // Rank 1 maps local_idx 0..8 -> global_idx 4..12
+            let expected_pos: [i64; 8] = [4, 5, 0, 1, 2, 3, 4, 5];
+            let expected_slots: [i32; 8] = [0, 0, 1, 1, 1, 1, 1, 1];
+            for local in 0..8usize {
+                let g = local + 4;
+                let expected_mask = (bitmap[g >> 3] >> (g & 7)) & 1;
+                let expected_tok = 1000 + g as i64;
+                let expected_label = if expected_mask != 0 { expected_tok } else { -100 };
+
+                let pos = i64::from_le_bytes(h_pos.as_slice()[local * 8..local * 8 + 8].try_into().unwrap());
+                let slot = i32::from_le_bytes(h_slots.as_slice()[local * 4..local * 4 + 4].try_into().unwrap());
+                let mask = h_mask.as_slice()[local];
+                let tok = i64::from_le_bytes(h_cp_toks.as_slice()[local * 8..local * 8 + 8].try_into().unwrap());
+                let lbl = i64::from_le_bytes(h_cp_labels.as_slice()[local * 8..local * 8 + 8].try_into().unwrap());
+
+                assert_eq!(pos, expected_pos[local], "pos mismatch at local={local}");
+                assert_eq!(slot, expected_slots[local], "slot mismatch at local={local}");
+                assert_eq!(mask, expected_mask, "mask mismatch at local={local}");
+                assert_eq!(tok, expected_tok, "cp_tok mismatch at local={local}");
+                assert_eq!(lbl, expected_label, "cp_label mismatch at local={local}");
+            }
         }
     }
 }

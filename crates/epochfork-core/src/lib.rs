@@ -15,8 +15,12 @@ pub use debug::{
 pub use feistel::FeistelPermutation;
 pub use ffi::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
-    delta_encode_fp32, minhash_tokens, ngram_hashes, pack_bfd, CpuFeatures, KernelError,
-    FEAT_AVX2, FEAT_AVX512, FEAT_SSE42,
+    delta_encode_fp32, minhash_tokens, ngram_hashes, pack_bfd, v2_crc32c, v2_delta_decode_bf16,
+    v2_delta_decode_fp16, v2_delta_decode_fp32, v2_delta_decode_fp8, v2_delta_decode_int8,
+    v2_delta_encode_bf16, v2_delta_encode_fp16, v2_delta_encode_fp32, v2_delta_encode_fp8,
+    v2_delta_encode_int8, v2_nthash_tokens, v2_pack_bfd_segtree, v2_pack_ffd_segtree,
+    v2_philox_permute_batch, v2_philox_unpermute_batch, v2_superminhash_tokens, CpuFeatures,
+    KernelError, FEAT_AVX2, FEAT_AVX512, FEAT_SSE42,
 };
 pub use file_lock::FileLock;
 pub use fs_atomic::{atomic_replace, atomic_write_bytes, unique_temp_path};
@@ -248,5 +252,147 @@ mod tests {
         assert_eq!(decoded.doc_cursor, 42);
         assert_eq!(decoded.pack_window_docs, None);
         assert_eq!(decoded.seq_len, None);
+    }
+
+    #[test]
+    fn zig_ffi_v2_delta_all_dtypes_and_wave0_parity() {
+        // BF16 & FP16 (with odd unaligned byte slice offset)
+        let base_u16: Vec<u16> = (0..515u16).map(|i| i.wrapping_mul(251)).collect();
+        let cur_u16: Vec<u16> = base_u16
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v.wrapping_add((i as u16) % 7))
+            .collect();
+        let mut base_b16 = vec![0xAAu8];
+        let mut cur_b16 = vec![0x55u8];
+        for &v in &base_u16 {
+            base_b16.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &cur_u16 {
+            cur_b16.extend_from_slice(&v.to_le_bytes());
+        }
+        let b16 = &base_b16[1..];
+        let c16 = &cur_b16[1..];
+
+        let mut planes_w0 = vec![0u8; c16.len()];
+        delta_encode_bf16(&cur_u16, &base_u16, &mut planes_w0).unwrap();
+
+        let mut planes_bf16 = vec![0u8; c16.len()];
+        let mut dec_bf16 = vec![0u8; c16.len()];
+        v2_delta_encode_bf16(c16, b16, &mut planes_bf16).unwrap();
+        assert_eq!(planes_bf16, planes_w0);
+        v2_delta_decode_bf16(&planes_bf16, b16, &mut dec_bf16).unwrap();
+        assert_eq!(dec_bf16, c16);
+
+        let mut planes_fp16 = vec![0u8; c16.len()];
+        let mut dec_fp16 = vec![0u8; c16.len()];
+        v2_delta_encode_fp16(c16, b16, &mut planes_fp16).unwrap();
+        assert_eq!(planes_fp16, planes_w0);
+        v2_delta_decode_fp16(&planes_fp16, b16, &mut dec_fp16).unwrap();
+        assert_eq!(dec_fp16, c16);
+
+        // FP32 (with unaligned byte slice offset)
+        let base_u32: Vec<u32> = (0..261i32)
+            .map(|i| ((i - 130) as f32 * 0.125).to_bits())
+            .collect();
+        let cur_u32: Vec<u32> = base_u32
+            .iter()
+            .map(|&b| (f32::from_bits(b) + 1e-4).to_bits())
+            .collect();
+        let mut base_b32 = vec![0xBBu8; 3];
+        let mut cur_b32 = vec![0xCCu8; 3];
+        for &v in &base_u32 {
+            base_b32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &cur_u32 {
+            cur_b32.extend_from_slice(&v.to_le_bytes());
+        }
+        let b32 = &base_b32[3..];
+        let c32 = &cur_b32[3..];
+
+        let mut planes32_w0 = vec![0u8; c32.len()];
+        delta_encode_fp32(&cur_u32, &base_u32, &mut planes32_w0).unwrap();
+
+        let mut planes32_v2 = vec![0u8; c32.len()];
+        let mut dec32_v2 = vec![0u8; c32.len()];
+        v2_delta_encode_fp32(c32, b32, &mut planes32_v2).unwrap();
+        assert_eq!(planes32_v2, planes32_w0);
+        v2_delta_decode_fp32(&planes32_v2, b32, &mut dec32_v2).unwrap();
+        assert_eq!(dec32_v2, c32);
+
+        // FP8 & INT8 across all 256 byte patterns + non-32-multiple length
+        let base_u8: Vec<u8> = (0..301usize).map(|i| (i & 0xFF) as u8).collect();
+        let cur_u8: Vec<u8> = base_u8
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b.wrapping_add(((i * 13 + 5) & 0xFF) as u8))
+            .collect();
+
+        let mut planes_fp8 = vec![0u8; cur_u8.len()];
+        let mut dec_fp8 = vec![0u8; cur_u8.len()];
+        v2_delta_encode_fp8(&cur_u8, &base_u8, &mut planes_fp8).unwrap();
+        v2_delta_decode_fp8(&planes_fp8, &base_u8, &mut dec_fp8).unwrap();
+        assert_eq!(dec_fp8, cur_u8);
+
+        let mut planes_i8 = vec![0u8; cur_u8.len()];
+        let mut dec_i8 = vec![0u8; cur_u8.len()];
+        v2_delta_encode_int8(&cur_u8, &base_u8, &mut planes_i8).unwrap();
+        v2_delta_decode_int8(&planes_i8, &base_u8, &mut dec_i8).unwrap();
+        assert_eq!(dec_i8, cur_u8);
+
+        // Misaligned byte lengths must fail closed
+        assert!(matches!(
+            v2_delta_encode_bf16(&[0u8; 3], &[0u8; 3], &mut [0u8; 3]),
+            Err(KernelError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            v2_delta_encode_fp32(&[0u8; 6], &[0u8; 6], &mut [0u8; 6]),
+            Err(KernelError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn zig_ffi_v2_crc32c_pack_hash_and_philox() {
+        // CRC32C RFC 3720 + multi-block parity with Wave 0
+        assert_eq!(v2_crc32c(0, b"123456789"), 0xE306_9283);
+        assert_eq!(v2_crc32c(0, b"123456789"), crc32c(0, b"123456789"));
+        let payload: Vec<u8> = (0..4099usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        assert_eq!(v2_crc32c(0xDEAD_BEEF, &payload), crc32c(0xDEAD_BEEF, &payload));
+
+        // BFD segtree bit-exact parity with Wave 0 pack_bfd + valid FFD segtree packing
+        let doc_lens: Vec<u32> = (0..257u32)
+            .map(|i| if i % 29 == 0 { 0 } else { 32 + ((i * 251 + 17) % 1500) })
+            .collect();
+        let (nb_w0, bins_w0) = pack_bfd(&doc_lens, 2048).unwrap();
+        let (nb_v2, bins_v2) = v2_pack_bfd_segtree(&doc_lens, 2048).unwrap();
+        assert_eq!(nb_v2, nb_w0);
+        assert_eq!(bins_v2, bins_w0);
+
+        let (nb_ffd, bins_ffd) = v2_pack_ffd_segtree(&doc_lens, 2048).unwrap();
+        let mut ffd_sums = vec![0u32; nb_ffd];
+        for (&len, &bid) in doc_lens.iter().zip(bins_ffd.iter()) {
+            ffd_sums[bid as usize] += len;
+        }
+        assert!(ffd_sums.iter().all(|&s| s <= 2048));
+
+        // Rolling ntHash & SuperMinHash
+        let tokens: Vec<u32> = (0..128u32).map(|i| i * 3 + 11).collect();
+        let hashes = v2_nthash_tokens(&tokens, 5);
+        assert_eq!(hashes.len(), 124);
+        let sig = v2_superminhash_tokens(&tokens, 5, 64);
+        assert_eq!(sig.len(), 64);
+        assert!(sig.iter().all(|&v| v != u64::MAX));
+
+        // Philox batched PRP bijection & exact inverse
+        let n = 1025usize;
+        let indices: Vec<u64> = (0..n as u64).collect();
+        let mut perm = vec![0u64; n];
+        let mut unperm = vec![0u64; n];
+        v2_philox_permute_batch(&indices, n as u64, 0xCAFE_BABE, 3, &mut perm).unwrap();
+        v2_philox_unpermute_batch(&perm, n as u64, 0xCAFE_BABE, 3, &mut unperm).unwrap();
+        assert_eq!(unperm, indices);
+        let unique: HashSet<u64> = perm.iter().copied().collect();
+        assert_eq!(unique.len(), n);
+        assert!(perm.iter().all(|&v| v < n as u64));
     }
 }

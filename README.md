@@ -2,11 +2,12 @@
 
 **Git-style time-travel data engine, elastic exact-once sequence packer, sub-second ordered-float delta checkpointer, and cryptographic training-lineage forensics platform for LLM, MoE, and RL post-training workloads.**
 
+[![CI](https://github.com/Elephantpanda6/EpochFork/actions/workflows/ci.yml/badge.svg)](https://github.com/Elephantpanda6/EpochFork/actions/workflows/ci.yml)
 [![Workspace](https://img.shields.io/badge/Rust_Workspace-18_Crates-orange)](#workspace-map-18-acyclic-crates)
 [![Zig SIMD](https://img.shields.io/badge/Zig_0.17.1-AVX2_%7C_AVX--512_%7C_NEON_%7C_SVE2-f7a41d)](#hardware-acceleration-architecture)
 [![CUDA](https://img.shields.io/badge/CUDA_13.0-sm__75..sm__120_%2B_PTX-76b900)](#hardware-acceleration-architecture)
-[![Python Adapters](https://img.shields.io/badge/Python_Adapters-10_Zero--Dep_Frameworks-3776ab)](#use-case-10-drop-in-integrations-across-10-pytorch--llm--rl-frameworks)
-[![Verified](https://img.shields.io/badge/Verified-217_Rust_%7C_17_Zig_%7C_44_Pytest-brightgreen)](#verified-test-matrix-colab-cpu--nvidia-l4)
+[![Python Adapters](https://img.shields.io/badge/Python_Adapters-10_Native_%2B_Zero--Dep-3776ab)](#use-case-10-drop-in-integrations-across-10-pytorch--llm--rl-frameworks)
+[![Verified](https://img.shields.io/badge/Verified-221_Rust_%7C_17_Zig_%7C_50_Pytest-brightgreen)](#verified-test-matrix-colab-gpu--github-actions-ci)
 [![License](https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue)](#license)
 
 ---
@@ -29,7 +30,7 @@
 - [Workspace Map (18 Acyclic Crates)](#workspace-map-18-acyclic-crates)
 - [CLI Reference](#cli-reference)
 - [Quick Start & Build Commands](#quick-start--build-commands)
-- [Verified Test Matrix (Colab CPU + NVIDIA L4)](#verified-test-matrix-colab-cpu--nvidia-l4)
+- [Verified Test Matrix (Colab GPU + GitHub Actions CI)](#verified-test-matrix-colab-gpu--github-actions-ci)
 - [Documentation](#documentation)
 - [License](#license)
 
@@ -547,7 +548,7 @@ report = oracle.assert_equivalent(sample_input)
 
 ### Use Case 10: Drop-In Integrations Across 10 PyTorch / LLM / RL Frameworks
 
-All 10 adapters under [`python/epochfork/adapters/`](python/epochfork/adapters/) are **lazy-loaded** and require **zero third-party ML libraries at import time**, shipping with built-in mock/in-memory backends for fast CPU-only CI testing:
+All 10 adapters under [`python/epochfork/adapters/`](python/epochfork/adapters/) are **lazy-loaded**, automatically accelerate hot paths through the native Rust/Zig/CUDA PyO3 extension (`epochfork._native`) when installed (verifiable via `.using_native`), and fall back transparently to **100% pure Python** (`EPOCHFORK_ADAPTER_BACKEND=python` or without a compiled wheel) requiring **zero third-party ML libraries at import time** for fast CPU-only CI testing:
 
 | # | Adapter Module | Primary Exports | Target Ecosystem |
 | :-: | :--- | :--- | :--- |
@@ -687,21 +688,20 @@ pytest -v tests/python
 
 ---
 
-## Verified Test Matrix (Colab CPU + NVIDIA L4)
+## Verified Test Matrix (Colab GPU + GitHub Actions CI)
 
-Full machine-readable report: [`benchmarks/colab_waves1_9_validation_report.json`](benchmarks/colab_waves1_9_validation_report.json).
+Full machine-readable report: [`benchmarks/colab_waves1_9_validation_report.json`](benchmarks/colab_waves1_9_validation_report.json). Continuous integration runs on every push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Linux Rust/Zig/Python wheel, Windows Rust/Zig, and zero-dep pure-Python), with release wheel builds in [`.github/workflows/release-wheels.yml`](.github/workflows/release-wheels.yml).
 
 | Suite | Environment | Result | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Zig Wave 0 x64** | `zig 0.17.1` (Linux x86-64) | **9/9 PASS** | AVX2 + AVX-512 + SSE4.2 isolated units |
-| **Zig Wave 1–9 x64 (`fast_v2.zig`)** | `zig 0.17.1` (`-fllvm -OReleaseSafe`) | **8/8 PASS** | 5-dtype tiled codecs, 3-way CRC32C, `ntHash`, SuperMinHash, segtree BFD, Philox PRP |
+| **Zig x86-64 Unified (`zig build test`)** | `zig 0.17.1` (Linux x86-64) | **17/17 PASS** | 9 Wave 0 (AVX2/AVX-512/SSE4.2) + 8 `fast_v2.zig` (5-dtype tiled codecs, 3-way CRC32C, `ntHash`, SuperMinHash, segtree BFD, Philox PRP) |
 | **Zig ARM64 NEON + SVE2** | `zig 0.17.1` (`aarch64-linux-gnu`) | **BUILD PASS** | Clean cross-compilation of `neon`, `sve2`, and `arm64_core` static libs |
-| **CUDA v1 + v2 Fatbins** | `nvcc 13.0.88` (NVIDIA L4) | **PASS (0 warnings)** | `142,544B` (v1) + `330,752B` (v2) across `sm_75, 80, 89, 90, 100, 120` + PTX |
-| **Rust Workspace (`-D warnings`)** | `rustc 1.100.1` (`strict` invariants) | **18/18 check, 217/217 PASS** | All 17 test crates green; 0 warnings; 0 uncached external crates |
-| **Rust Differential & GPU Suites** | Colab CPU + NVIDIA L4 | **45/45 scalar + 49/49 GPU PASS** | Bit-exact scalar vs. SIMD and live `libcuda.so.1` verification |
+| **CUDA v1 + v2 Fatbins** | `nvcc 13.0.88` (NVIDIA L4 & T4) | **PASS (0 warnings)** | `142,544B` (v1) + `330,752B` (v2) + SHA-256 manifests across `sm_75, 80, 89, 90, 100, 120` + PTX |
+| **Rust Workspace (`-D warnings`)** | `rustc 1.100.1` (`strict` invariants) | **18/18 check, 221/221 PASS** | Includes `v2_*` Zig FFI codecs, loopback HTTP/1.1 SigV4 S3 + Range + multipart + NVMe cache, and live CUDA v2 kernel parity; 0 warnings; 0 uncached crates |
+| **Rust Differential & GPU Suites** | Colab CPU + NVIDIA T4/L4 | **Scalar + 77/77 GPU PASS** | Bit-exact scalar vs. Zig SIMD v2 parity and live `libcuda.so.1` v1/v2 fatbin verification |
 | **CLI v2 Release & Parity** | `target/release/epochfork` | **PASS** | `doctor`, `tui`, `diag-dump`, `sdc-check`, and bit-exact scalar vs. `auto` `bench` |
-| **Python Adapters + Native Wheel** | `Python 3.13`, `pytest 9.2`, `maturin` | **16/16 pure + 44/44 GPU PASS** | Passed under both normal Python and `python3 -O` |
-| **Live L4 GPU E2E Validation** | `NVIDIA L4 23GB` + `x86_64_v4 AVX-512` | **4/4 PASS** | `99.90%` BF16 high-byte zero collapse (`0.53 ms`), `98.9%` density, `2.13x` delta compression, `96/96` SIGKILL elastic resume, TLS 1.3 Hub + culprit `doc_id=55` #1 |
+| **Python Adapters + Native PyO3 v2 Wheel** | `Python 3.13`, `pytest 9.2`, `maturin` | **16/16 pure + 50/50 GPU PASS** | Passed under normal Python and `python3 -O`; includes live 2-rank `torch.distributed` Gloo FSDP2 reshard, live `GpuKernelsV2` parity, unified Rust+Python failpoints, and native-vs-Python adapter parity |
+| **Live GPU E2E Validation** | `NVIDIA L4 23GB` & `Tesla T4 15GB` | **4/4 PASS** | `99.90%` BF16 zero collapse (`0.53 ms` L4 / `0.55 ms` T4), `98.9%` density, `2.13x` delta compression, `96/96` SIGKILL elastic resume, TLS 1.3 Hub + culprit `doc_id=55` #1 |
 
 ---
 

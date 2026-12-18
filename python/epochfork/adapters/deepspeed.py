@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Protocol
 
+from epochfork.adapters import _get_native
 from epochfork.debug import check_failpoint, check_invariant, record_event
 
 __all__ = [
@@ -95,13 +96,26 @@ class ZeroCheckpointStore(Protocol):
 
 
 class InMemoryZeroStore:
-    """Thread-safe in-memory ZeRO partition store for CPU-only testing."""
+    """Thread-safe in-memory ZeRO partition store with optional native Rust delta compression."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_native: Optional[bool] = None) -> None:
         self._lock = threading.RLock()
+        self._use_native = use_native
         self._data: dict[
-            int, dict[int, tuple[dict[str, bytes], dict[str, ZeroPartitionMeta], dict[str, Any]]]
+            int,
+            dict[
+                int,
+                tuple[
+                    dict[str, tuple[Optional[str], bytes, int]],
+                    dict[str, ZeroPartitionMeta],
+                    dict[str, Any],
+                ],
+            ],
         ] = {}
+
+    @property
+    def using_native(self) -> bool:
+        return _get_native(self._use_native) is not None
 
     def save_rank_partition(
         self,
@@ -111,9 +125,18 @@ class InMemoryZeroStore:
         metas: Mapping[str, ZeroPartitionMeta],
         extra_meta: Mapping[str, Any],
     ) -> None:
+        native = _get_native(self._use_native)
+        encoded_blobs: dict[str, tuple[Optional[str], bytes, int]] = {}
+        for k, v in blobs.items():
+            raw = bytes(v)
+            if native is not None and len(raw) > 0 and (len(raw) % 4 == 0):
+                enc, comp = native.py_encode_delta_v2("fp32", raw, None, 3)
+                encoded_blobs[k] = (str(enc), bytes(comp), len(raw))
+            else:
+                encoded_blobs[k] = (None, raw, len(raw))
         with self._lock:
             self._data.setdefault(step, {})[rank] = (
-                {k: bytes(v) for k, v in blobs.items()},
+                encoded_blobs,
                 dict(metas),
                 dict(extra_meta),
             )
@@ -124,8 +147,23 @@ class InMemoryZeroStore:
         with self._lock:
             if step not in self._data or rank not in self._data[step]:
                 raise KeyError(f"missing ZeRO partition for step={step} rank={rank}")
-            blobs, metas, extra = self._data[step][rank]
-            return dict(blobs), dict(metas), dict(extra)
+            encoded_blobs, metas, extra = self._data[step][rank]
+            decoded_blobs: dict[str, bytes] = {}
+            native: Any = None
+            for k, (enc, payload, raw_len) in encoded_blobs.items():
+                if enc is not None:
+                    if native is None:
+                        native = _get_native(use_native=True)
+                        if native is None:
+                            raise RuntimeError(
+                                "native extension `epochfork._native` required to decode ZeRO partition"
+                            )
+                    decoded_blobs[k] = bytes(
+                        native.py_decode_delta_v2("fp32", enc, payload, None, int(raw_len))
+                    )
+                else:
+                    decoded_blobs[k] = payload
+            return decoded_blobs, dict(metas), dict(extra)
 
     def list_ranks(self, step: int) -> list[int]:
         with self._lock:
@@ -170,10 +208,20 @@ class DeepSpeedZeroAdapter:
         config: DeepSpeedZeroConfig,
         *,
         store: Optional[ZeroCheckpointStore] = None,
+        use_native: Optional[bool] = None,
     ) -> None:
         config.validate()
         self.config = config
-        self.store: ZeroCheckpointStore = store if store is not None else InMemoryZeroStore()
+        self._use_native = use_native
+        self.store: ZeroCheckpointStore = (
+            store if store is not None else InMemoryZeroStore(use_native=use_native)
+        )
+
+    @property
+    def using_native(self) -> bool:
+        if hasattr(self.store, "using_native"):
+            return bool(getattr(self.store, "using_native"))
+        return _get_native(self._use_native) is not None
 
     def _detect_stage(self, engine: Any) -> int:
         if hasattr(engine, "zero_optimization_stage") and callable(engine.zero_optimization_stage):
