@@ -593,6 +593,22 @@ mod tests {
         h.iter().map(|v| format!("{v:08x}")).collect()
     }
 
+    fn sha256_lf_text_hex(path: &std::path::Path) -> String {
+        let raw = std::fs::read(path).expect("source file must exist");
+        let mut normalized = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'\r' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                normalized.push(b'\n');
+                i += 2;
+            } else {
+                normalized.push(raw[i]);
+                i += 1;
+            }
+        }
+        sha256_hex(&normalized)
+    }
+
     #[test]
     fn wave0f_fatbin_sha256_provenance_matches_manifest() {
         let cuda_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -606,7 +622,7 @@ mod tests {
 
         let manifest_str = std::fs::read_to_string(&manifest_path)
             .expect("kernels/cuda/fatbin.manifest.json must exist after Wave 0F rebuild");
-        let src_sha = sha256_hex(&std::fs::read(&src_path).expect("pack_unpack.cu must exist"));
+        let src_sha = sha256_lf_text_hex(&src_path);
         let fb_sha = sha256_hex(&std::fs::read(&fb_path).expect("epochfork_kernels.fatbin must exist"));
 
         assert!(
@@ -697,8 +713,7 @@ mod tests {
         if v2_manifest_path.is_file() {
             let manifest_str = std::fs::read_to_string(&v2_manifest_path)
                 .expect("failed to read kernels/cuda/v2_fatbin.manifest.json");
-            let src_sha =
-                sha256_hex(&std::fs::read(&v2_src_path).expect("v2_kernels.cu must exist"));
+            let src_sha = sha256_lf_text_hex(&v2_src_path);
             let fb_sha = sha256_hex(
                 &std::fs::read(&v2_fb_path).expect("epochfork_v2_kernels.fatbin must exist"),
             );
