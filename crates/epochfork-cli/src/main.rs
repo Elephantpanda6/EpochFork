@@ -1,3 +1,5 @@
+mod v2_commands;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use epochfork_ckpt::{list_committed_steps, load_manifest, verify_checkpoint};
@@ -177,6 +179,8 @@ enum Commands {
         #[arg(long)]
         step: Option<u64>,
     },
+    #[command(flatten)]
+    V2(v2_commands::V2Command),
 }
 
 #[derive(Subcommand)]
@@ -574,6 +578,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
                 Ok::<(), anyhow::Error>(())
             })?;
+        }
+        Commands::V2(v2) => {
+            v2_commands::run_v2_command(v2)?;
         }
     }
     Ok(())

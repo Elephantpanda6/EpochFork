@@ -2,6 +2,7 @@ pub mod hub;
 pub mod mux;
 pub mod proto;
 pub mod tls;
+pub mod v2;
 
 pub use hub::{
     start_hub, start_hub_with_limits, HubClient, HubConfig, HubError, HubLimits, RunningHub,

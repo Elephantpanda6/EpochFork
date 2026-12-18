@@ -1,7 +1,7 @@
 /target/
-/zig-out/
-/.zig-cache/
-/zig-cache/
+zig-out/
+.zig-cache/
+zig-cache/
 /.venv/
 __pycache__/
 *.pyc
@@ -19,3 +19,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+.env
+*.key
+*.pem

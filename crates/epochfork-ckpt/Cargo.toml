@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 epochfork-core.workspace = true
 epochfork-cuda.workspace = true
+epochfork-codec.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 ciborium.workspace = true

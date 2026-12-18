@@ -1,4 +1,6 @@
 pub mod ops;
+pub mod segmented_wal;
+pub mod unlearn;
 pub mod wal;
 pub mod watchdog;
 
@@ -7,11 +9,30 @@ pub use ops::{
     load_blame_bundle, load_branch_spec, wal_path, BisectReport, BisectVerdict, BlameBundle,
     BlameDoc, BranchSpec, OpsError, MAX_BLAME_BUNDLE_BYTES,
 };
+pub use segmented_wal::{
+    SegmentedWalConfig, SegmentedWalReader, SegmentedWalSummary, SegmentedWalWriter,
+    SparseIndexEntry, EPIDX_MAGIC, EPWAL2_SEG_MAGIC,
+};
+pub use unlearn::{
+    execute_surgical_unlearn, plan_surgical_unlearn, segmented_wal_dir, LineageError, UnlearnPlan,
+};
 pub use wal::{
     read_wal, LineageWalWriter, StepLineageRecord, WalError, WalReadResult, GENESIS_HASH,
     MAX_WAL_FRAME_LEN, WAL_V2_MAGIC,
 };
 pub use watchdog::{SpikeAlert, SpikeWatchdog};
+
+#[cfg(test)]
+pub(crate) fn rotate_failpoint_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
+#[cfg(test)]
+pub(crate) fn unlearn_failpoint_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,6 @@
 pub mod driver;
 pub mod kernels;
+pub mod pool;
 
 pub use driver::{
     device_info, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult,
@@ -7,6 +8,10 @@ pub use driver::{
     CudaStream, DeviceBuffer, PinnedBuffer,
 };
 pub use kernels::EpochForkGpuKernels;
+pub use pool::{
+    BorrowedCudaStream, CudaGraphGuard, DeviceRingPool, DeviceRingSlot, IpcBufferHandle,
+    PinnedSlabGuard, PinnedSlabPool, PoolConfig,
+};
 
 #[cfg(test)]
 mod tests {

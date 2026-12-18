@@ -256,6 +256,7 @@ dependencies = [
  "blake3",
  "ciborium",
  "crossbeam-channel",
+ "epochfork-codec",
  "epochfork-core",
  "epochfork-cuda",
  "hex",
@@ -273,11 +274,27 @@ dependencies = [
  "epochfork-ckpt",
  "epochfork-core",
  "epochfork-cuda",
+ "epochfork-forensics",
+ "epochfork-ingest",
  "epochfork-lineage",
  "epochfork-net",
  "epochfork-store",
+ "epochfork-telemetry",
  "hex",
  "tokio",
+]
+
+[[package]]
+name = "epochfork-codec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-core",
+ "hex",
+ "serde",
+ "thiserror",
+ "zstd",
 ]
 
 [[package]]
@@ -298,8 +315,76 @@ dependencies = [
 name = "epochfork-cuda"
 version = "0.1.0"
 dependencies = [
+ "epochfork-core",
  "libloading",
  "thiserror",
+]
+
+[[package]]
+name = "epochfork-curriculum"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-core",
+ "hex",
+ "roaring",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "epochfork-dist-ckpt"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-ckpt",
+ "epochfork-codec",
+ "epochfork-core",
+ "hex",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "epochfork-forensics"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-core",
+ "epochfork-lineage",
+ "hex",
+ "serde",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
+name = "epochfork-ingest"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-core",
+ "epochfork-store",
+ "hex",
+ "serde",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
+name = "epochfork-io"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "epochfork-core",
+ "libc",
+ "thiserror",
+ "windows-sys 0.59.0",
+ "zstd",
 ]
 
 [[package]]
@@ -338,6 +423,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "epochfork-objstore"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "epochfork-core",
+ "hex",
+ "rustls",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "epochfork-pack"
 version = "0.1.0"
 dependencies = [
@@ -367,6 +467,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "epochfork-rl"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ciborium",
+ "crossbeam-channel",
+ "epochfork-codec",
+ "epochfork-core",
+ "hex",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "epochfork-store"
 version = "0.1.0"
 dependencies = [
@@ -379,6 +493,16 @@ dependencies = [
  "thiserror",
  "windows-sys 0.59.0",
  "zstd",
+]
+
+[[package]]
+name = "epochfork-telemetry"
+version = "0.1.0"
+dependencies = [
+ "epochfork-core",
+ "serde",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

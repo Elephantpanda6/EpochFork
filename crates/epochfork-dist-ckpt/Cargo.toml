@@ -1,0 +1,15 @@
+[package]
+name = "epochfork-dist-ckpt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochfork-core.workspace = true
+epochfork-codec.workspace = true
+epochfork-ckpt.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+blake3.workspace = true
+hex.workspace = true

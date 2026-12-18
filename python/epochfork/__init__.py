@@ -19,34 +19,74 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-try:
-    import torch
-except ImportError:
-    torch = None  # type: ignore[assignment]
+torch: Any = None
 
-from epochfork._native import (
-    Batch as _NativeBatch,
-    DatasetStore,
-    DlpackBuffer,
-    NativeCheckpointer as _NativeCheckpointer,
-    NativeDataLoader as _NativeDataLoader,
-    NativeGpuKernels as _NativeGpuKernels,
-    NativeHubClient as _NativeHubClient,
-    NativeHubServer as _NativeHubServer,
-    RunTracker as _NativeRunTracker,
-    hw_info,
-    list_committed_steps_readonly,
-    py_branch_run as branch_run,
-    py_crc32c as crc32c,
-    py_delta_decode_bf16 as delta_decode_bf16,
-    py_delta_decode_fp32 as delta_decode_fp32,
-    py_delta_encode_bf16 as delta_encode_bf16,
-    py_delta_encode_fp32 as delta_encode_fp32,
-    py_export_blame_bundle as export_blame_bundle,
-    py_load_blame_bundle as load_blame_bundle,
-    py_load_branch_spec as load_branch_spec,
-    py_wal_suspect_docs as wal_suspect_docs,
-    restore_checkpoint_readonly,
+_NATIVE_EXPORTS = (
+    "DatasetStore",
+    "DlpackBuffer",
+    "hw_info",
+    "list_committed_steps_readonly",
+    "branch_run",
+    "crc32c",
+    "delta_encode_bf16",
+    "delta_decode_bf16",
+    "delta_encode_fp32",
+    "delta_decode_fp32",
+    "export_blame_bundle",
+    "load_blame_bundle",
+    "load_branch_spec",
+    "wal_suspect_docs",
+    "restore_checkpoint_readonly",
+)
+_NATIVE_IMPORT_ERROR: Optional[ModuleNotFoundError] = None
+try:
+    from epochfork._native import (
+        Batch as _NativeBatch,
+        DatasetStore,
+        DlpackBuffer,
+        NativeCheckpointer as _NativeCheckpointer,
+        NativeDataLoader as _NativeDataLoader,
+        NativeGpuKernels as _NativeGpuKernels,
+        NativeHubClient as _NativeHubClient,
+        NativeHubServer as _NativeHubServer,
+        RunTracker as _NativeRunTracker,
+        hw_info,
+        list_committed_steps_readonly,
+        py_branch_run as branch_run,
+        py_crc32c as crc32c,
+        py_delta_decode_bf16 as delta_decode_bf16,
+        py_delta_decode_fp32 as delta_decode_fp32,
+        py_delta_encode_bf16 as delta_encode_bf16,
+        py_delta_encode_fp32 as delta_encode_fp32,
+        py_export_blame_bundle as export_blame_bundle,
+        py_load_blame_bundle as load_blame_bundle,
+        py_load_branch_spec as load_branch_spec,
+        py_wal_suspect_docs as wal_suspect_docs,
+        restore_checkpoint_readonly,
+    )
+
+    _NATIVE_AVAILABLE = True
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("epochfork._native", "_native"):
+        raise
+    _NATIVE_AVAILABLE = False
+    _NATIVE_IMPORT_ERROR = _exc
+
+
+def __getattr__(name: str) -> Any:
+    if not _NATIVE_AVAILABLE and name in _NATIVE_EXPORTS:
+        raise ImportError(
+            f"epochfork.{name} requires the compiled native extension `epochfork._native` "
+            "(build it with `maturin develop --release -m crates/epochfork-py/Cargo.toml`)."
+        ) from _NATIVE_IMPORT_ERROR
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+from epochfork import adapters, debug
+from epochfork.debug import (
+    DifferentialOracle,
+    configure_debug,
+    dump_python_diagnostics,
+    failpoint,
 )
 
 __all__ = [
@@ -74,6 +114,12 @@ __all__ = [
     "HubServer",
     "HubClient",
     "GpuKernels",
+    "debug",
+    "adapters",
+    "configure_debug",
+    "failpoint",
+    "DifferentialOracle",
+    "dump_python_diagnostics",
 ]
 
 _DTYPE_TO_STR: Optional[dict[Any, str]] = None

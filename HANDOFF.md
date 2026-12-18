@@ -1,8 +1,8 @@
 # EpochFork — Saved Progress & Resume / Setup Guide
 
-**Repository:** `C:\Users\bonth\Desktop\epochfork`  
+**Repository:** `https://github.com/Elephantpanda6/EpochFork`  
 **Branch:** `main`  
-**Last Feature & Bug-Fix Commit:** `04f89e8` (*Fix 99 audit findings across core, cuda, store, ckpt, pack, lineage, net, cli, and py*)
+**Current Milestone:** Waves 0–9 complete and verified (18-crate Rust workspace, Zig x64 + ARM64 kernels, CUDA 13.0 v1/v2 multi-SM fatbins, 10 Python framework adapters, CLI v2, and live Colab L4 GPU + CPU validation — see `benchmarks/colab_waves1_9_validation_report.json` and `docs/DEBUGGING_GUIDE.md`).
 
 ---
 
@@ -31,7 +31,7 @@ All **6 implementation phases** plus a full **7-slice pre-release bug-fixing rou
 > Note: On this Windows low-RAM host, always serialize builds with `-j1` and use `;` (never `&&`/`||`) in PowerShell 5.1.
 
 ```powershell
-Set-Location C:\Users\bonth\Desktop\epochfork
+Set-Location <REPO_ROOT>
 
 # 1. Zig SIMD kernel tests
 zig build test -j1 --summary all
@@ -45,8 +45,8 @@ cargo build --release -p epochfork-cli -j1
 .\target\release\epochfork.exe hwinfo
 
 # 4. Rebuild Python native extension into .venv and run full pytest (normal + -O)
-$env:VIRTUAL_ENV = "C:\Users\bonth\Desktop\epochfork\.venv"
-$env:PYO3_PYTHON = "C:\Users\bonth\Desktop\epochfork\.venv\Scripts\python.exe"
+$env:VIRTUAL_ENV = "<REPO_ROOT>\.venv"
+$env:PYO3_PYTHON = "<REPO_ROOT>\.venv\Scripts\python.exe"
 .\.venv\Scripts\maturin.exe develop --release --uv -j 1
 .\.venv\Scripts\python.exe -m pytest tests\python -v
 .\.venv\Scripts\python.exe -O -m pytest tests\python -v
@@ -74,7 +74,7 @@ Because `nvcc` is not installed locally on Windows, `kernels/cuda/epochfork_kern
 
 2. **Rebuild `epochfork_kernels.fatbin` and run Linux `AVX-512` + `sm_120` validation on an ephemeral G4:**
    - Upload the repo archive (excluding `target/`, `.venv/`, `.git/`, `zig-out/`, `.zig-cache/`).
-   - Run `python3 colab/build_fatbin.py` (`nvcc >= 12.8`) and download the updated `kernels/cuda/epochfork_kernels.fatbin` back to `C:\Users\bonth\Desktop\epochfork\kernels\cuda\epochfork_kernels.fatbin`.
+   - Run `python3 colab/build_fatbin.py` (`nvcc >= 12.8`) and download the updated `kernels/cuda/epochfork_kernels.fatbin` back to `<REPO_ROOT>/kernels/cuda/epochfork_kernels.fatbin`.
    - Run `python3 colab/g4_setup_and_build.py` (Zig `AVX-512` tests + Cargo workspace tests + Linux `cp313` wheel) and `python3 colab/run_g4_validation.py`.
 
 3. **After downloading the rebuilt `epochfork_kernels.fatbin` locally:**
@@ -86,5 +86,5 @@ Because `nvcc` is not installed locally on Windows, `kernels/cuda/epochfork_kern
 
 ## 4. Optional Next Milestones
 
-- **GitHub Backup / Private Repo:** Publish `C:\Users\bonth\Desktop\epochfork` to a private GitHub repository when ready.
+- **GitHub Repository:** Published at `https://github.com/Elephantpanda6/EpochFork`.
 - **Documentation & Packaging:** Add a public-facing `README.md` and build redistributable wheels (`maturin build --release -j 1`) for Windows `cp312` and Linux `cp313`.

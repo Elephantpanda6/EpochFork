@@ -1,6 +1,7 @@
 pub mod format;
 pub mod io;
 pub mod store;
+pub mod v2;
 
 pub use format::{
     write_shard, DocMeta, ShardError, ShardHeader, ShardReader, ShardWriteConfig,

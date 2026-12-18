@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod manifest;
+pub mod streaming;
 
 pub use engine::{
     branch_dir, list_committed_steps, list_committed_steps_with_ancestry, load_manifest,

@@ -1,11 +1,17 @@
 pub mod cursor;
+pub mod debug;
 pub mod feistel;
 pub mod ffi;
 pub mod file_lock;
 pub mod fs_atomic;
 pub mod path_safety;
+pub mod prp;
 
 pub use cursor::StreamCursor;
+pub use debug::{
+    check_failpoint, check_invariant, debug_config, dump_diagnostics_json, record_event,
+    BackendOverride, DebugConfig, DiagEvent, FailpointAction, InvariantMode,
+};
 pub use feistel::FeistelPermutation;
 pub use ffi::{
     cpu_features, crc32c, delta_decode_bf16, delta_decode_fp32, delta_encode_bf16,
@@ -18,6 +24,7 @@ pub use path_safety::{
     is_windows_reserved_name, validate_path_component, validate_rel_path, validate_shard_id,
     validate_view_name, PathSafetyError,
 };
+pub use prp::{DomainCursorState, DomainStreamSpec, FastFeistelPermutation, HierarchicalWeightedPrp};
 
 #[cfg(test)]
 mod tests {

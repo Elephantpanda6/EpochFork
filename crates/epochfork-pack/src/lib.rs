@@ -10,6 +10,8 @@
 //!   5. Resuming from `StreamCursor` under ANY new `(world_size, batch_size)` yields
 //!      mathematically zero duplicated and zero skipped packed sequences.
 
+pub mod v2;
+
 use blake3::Hasher;
 use crossbeam_channel::{bounded, Receiver};
 use epochfork_core::{pack_bfd, FeistelPermutation, KernelError, StreamCursor};

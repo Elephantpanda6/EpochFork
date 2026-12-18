@@ -2,12 +2,21 @@
 resolver = "2"
 members = [
     "crates/epochfork-core",
-    "crates/epochfork-store",
+    "crates/epochfork-io",
     "crates/epochfork-cuda",
+    "crates/epochfork-codec",
+    "crates/epochfork-store",
+    "crates/epochfork-objstore",
+    "crates/epochfork-ingest",
     "crates/epochfork-pack",
+    "crates/epochfork-curriculum",
+    "crates/epochfork-rl",
     "crates/epochfork-ckpt",
+    "crates/epochfork-dist-ckpt",
     "crates/epochfork-lineage",
+    "crates/epochfork-forensics",
     "crates/epochfork-net",
+    "crates/epochfork-telemetry",
     "crates/epochfork-py",
     "crates/epochfork-cli",
 ]
@@ -19,12 +28,16 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 epochfork-core = { path = "crates/epochfork-core" }
-epochfork-store = { path = "crates/epochfork-store" }
 epochfork-cuda = { path = "crates/epochfork-cuda" }
+epochfork-codec = { path = "crates/epochfork-codec" }
+epochfork-store = { path = "crates/epochfork-store" }
+epochfork-ingest = { path = "crates/epochfork-ingest" }
 epochfork-pack = { path = "crates/epochfork-pack" }
 epochfork-ckpt = { path = "crates/epochfork-ckpt" }
 epochfork-lineage = { path = "crates/epochfork-lineage" }
+epochfork-forensics = { path = "crates/epochfork-forensics" }
 epochfork-net = { path = "crates/epochfork-net" }
+epochfork-telemetry = { path = "crates/epochfork-telemetry" }
 
 anyhow = "1"
 thiserror = "2"
